@@ -1,0 +1,217 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Reusable Hardened Primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidHexColor(val) {
+      return val is string && val.size() == 7 && val.matches('^#[0-9a-fA-F]{6}$');
+    }
+
+    function isValidPublicProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid', 'displayName', 'avatar', 'color', 'photoURL',
+          'score', 'gamesPlayed', 'wins', 'contactsSuccess',
+          'disconnectsSuccess', 'bestStreak', 'isPublic',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'displayName', 'avatar', 'color', 'photoURL',
+          'score', 'gamesPlayed', 'wins', 'contactsSuccess',
+          'disconnectsSuccess', 'bestStreak', 'isPublic',
+          'createdAt', 'updatedAt'
+        ])
+        && data.uid is string && data.uid == userId && data.uid == request.auth.uid && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 32
+        && data.avatar is string && data.avatar.size() >= 1 && data.avatar.size() <= 16
+        && isValidHexColor(data.color)
+        && data.photoURL is string && data.photoURL.size() <= 512
+        && data.score is number && data.score >= 0 && data.score <= 1000000
+        && data.gamesPlayed is number && data.gamesPlayed >= 0 && data.gamesPlayed <= 100000
+        && data.wins is number && data.wins >= 0 && data.wins <= 100000
+        && data.contactsSuccess is number && data.contactsSuccess >= 0 && data.contactsSuccess <= 100000
+        && data.disconnectsSuccess is number && data.disconnectsSuccess >= 0 && data.disconnectsSuccess <= 100000
+        && data.bestStreak is number && data.bestStreak >= 0 && data.bestStreak <= 1000
+        && data.isPublic is bool && data.isPublic == true
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPrivateUser(data, userId) {
+      return data.keys().hasAll([
+          'uid', 'email', 'soundEnabled', 'graphicsQuality',
+          'preferredAvatar', 'preferredColor', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'email', 'soundEnabled', 'graphicsQuality',
+          'preferredAvatar', 'preferredColor', 'createdAt', 'updatedAt'
+        ])
+        && data.uid is string && data.uid == userId && data.uid == request.auth.uid && isValidId(data.uid)
+        && data.email is string && data.email.size() <= 254
+        && data.soundEnabled is bool
+        && data.graphicsQuality is string && (data.graphicsQuality == 'high' || data.graphicsQuality == 'balanced')
+        && data.preferredAvatar is string && data.preferredAvatar.size() >= 1 && data.preferredAvatar.size() <= 16
+        && isValidHexColor(data.preferredColor)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMatchRecord(data, userId, matchId) {
+      return data.keys().hasAll([
+          'matchId', 'userId', 'roomCode', 'mode', 'category',
+          'secretWord', 'role', 'won', 'scoreEarned',
+          'contactsCount', 'disconnectsCount', 'playersCount', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'matchId', 'userId', 'roomCode', 'mode', 'category',
+          'secretWord', 'role', 'won', 'scoreEarned',
+          'contactsCount', 'disconnectsCount', 'playersCount', 'createdAt'
+        ])
+        && data.matchId is string && data.matchId == matchId && isValidId(data.matchId)
+        && data.userId is string && data.userId == userId && data.userId == request.auth.uid && isValidId(data.userId)
+        && data.roomCode is string && data.roomCode.size() >= 4 && data.roomCode.size() <= 6 && data.roomCode.matches('^[A-Z0-9]+$')
+        && data.mode is string && (data.mode == 'classic' || data.mode == 'blitz' || data.mode == 'category')
+        && data.category is string && data.category.size() <= 40
+        && data.secretWord is string && data.secretWord.size() >= 1 && data.secretWord.size() <= 60
+        && data.role is string && (data.role == 'host' || data.role == 'player')
+        && data.won is bool
+        && data.scoreEarned is number && data.scoreEarned >= 0 && data.scoreEarned <= 500
+        && data.contactsCount is number && data.contactsCount >= 0 && data.contactsCount <= 30
+        && data.disconnectsCount is number && data.disconnectsCount >= 0 && data.disconnectsCount <= 30
+        && data.playersCount is number && data.playersCount >= 1 && data.playersCount <= 16
+        && data.createdAt is timestamp && data.createdAt == request.time;
+    }
+
+    // 1. Public Leaderboard & Player Stats (Zero PII)
+    match /players_public/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || (resource != null && existing().isPublic == true));
+      allow list: if existing().isPublic == true && request.query.limit <= 50;
+
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidPublicProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().score == 0
+        && incoming().gamesPlayed == 0
+        && incoming().wins == 0
+        && incoming().contactsSuccess == 0
+        && incoming().disconnectsSuccess == 0
+        && incoming().bestStreak == 0;
+
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidPublicProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: Update public appearance
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'avatar', 'color', 'photoURL', 'updatedAt'])
+          ||
+          // Action 2: Record completed match stats (strictly bounded deltas)
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'score', 'gamesPlayed', 'wins', 'contactsSuccess',
+              'disconnectsSuccess', 'bestStreak', 'displayName',
+              'avatar', 'color', 'photoURL', 'updatedAt'
+            ])
+            && incoming().gamesPlayed == existing().gamesPlayed + 1
+            && incoming().score >= existing().score
+            && incoming().score <= existing().score + 500
+            && incoming().wins >= existing().wins
+            && incoming().wins <= existing().wins + 1
+            && incoming().contactsSuccess >= existing().contactsSuccess
+            && incoming().contactsSuccess <= existing().contactsSuccess + 30
+            && incoming().disconnectsSuccess >= existing().disconnectsSuccess
+            && incoming().disconnectsSuccess <= existing().disconnectsSuccess + 30
+            && incoming().bestStreak >= existing().bestStreak
+            && incoming().bestStreak <= existing().bestStreak + 1
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // 2. Private User Account (Strict PII Isolation)
+    match /users_private/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && isOwner(userId);
+      allow list: if false;
+
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidPrivateUser(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidPrivateUser(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'email', 'soundEnabled', 'graphicsQuality',
+          'preferredAvatar', 'preferredColor', 'updatedAt'
+        ]);
+
+      allow delete: if false;
+
+      // 3. Immutable Match History Subcollection (Master Gate checks parent)
+      match /matches/{matchId} {
+        allow get: if isSignedIn()
+          && isValidId(userId)
+          && isValidId(matchId)
+          && isOwner(userId)
+          && exists(/databases/$(database)/documents/users_private/$(userId));
+
+        allow list: if isSignedIn()
+          && isValidId(userId)
+          && isOwner(userId)
+          && existing().userId == request.auth.uid
+          && request.query.limit <= 30
+          && exists(/databases/$(database)/documents/users_private/$(userId));
+
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(matchId)
+          && isOwner(userId)
+          && isValidMatchRecord(incoming(), userId, matchId)
+          && exists(/databases/$(database)/documents/users_private/$(userId));
+
+        allow update, delete: if false;
+      }
+    }
+  }
+}

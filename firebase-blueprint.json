@@ -1,0 +1,226 @@
+{
+  "entities": {
+    "PublicPlayerProfile": {
+      "title": "PublicPlayerProfile",
+      "description": "Public leaderboard and player statistics profile containing no PII.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "avatar": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16
+        },
+        "color": {
+          "type": "string",
+          "minLength": 7,
+          "maxLength": 7,
+          "pattern": "^#[0-9a-fA-F]{6}$"
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "score": {
+          "type": "number"
+        },
+        "gamesPlayed": {
+          "type": "number"
+        },
+        "wins": {
+          "type": "number"
+        },
+        "contactsSuccess": {
+          "type": "number"
+        },
+        "disconnectsSuccess": {
+          "type": "number"
+        },
+        "bestStreak": {
+          "type": "number"
+        },
+        "isPublic": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "avatar",
+        "color",
+        "photoURL",
+        "score",
+        "gamesPlayed",
+        "wins",
+        "contactsSuccess",
+        "disconnectsSuccess",
+        "bestStreak",
+        "isPublic",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PrivateUserAccount": {
+      "title": "PrivateUserAccount",
+      "description": "Strictly isolated private user record containing PII (email) and personal settings.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254
+        },
+        "soundEnabled": {
+          "type": "boolean"
+        },
+        "graphicsQuality": {
+          "type": "string",
+          "enum": ["high", "balanced"]
+        },
+        "preferredAvatar": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16
+        },
+        "preferredColor": {
+          "type": "string",
+          "minLength": 7,
+          "maxLength": 7,
+          "pattern": "^#[0-9a-fA-F]{6}$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "email",
+        "soundEnabled",
+        "graphicsQuality",
+        "preferredAvatar",
+        "preferredColor",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MatchHistoryRecord": {
+      "title": "MatchHistoryRecord",
+      "description": "Immutable summary of a completed Contact game round for a user.",
+      "type": "object",
+      "properties": {
+        "matchId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "roomCode": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 6,
+          "pattern": "^[A-Z0-9]+$"
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["classic", "blitz", "category"]
+        },
+        "category": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "secretWord": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "role": {
+          "type": "string",
+          "enum": ["host", "player"]
+        },
+        "won": {
+          "type": "boolean"
+        },
+        "scoreEarned": {
+          "type": "number"
+        },
+        "contactsCount": {
+          "type": "number"
+        },
+        "disconnectsCount": {
+          "type": "number"
+        },
+        "playersCount": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "matchId",
+        "userId",
+        "roomCode",
+        "mode",
+        "category",
+        "secretWord",
+        "role",
+        "won",
+        "scoreEarned",
+        "contactsCount",
+        "disconnectsCount",
+        "playersCount",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/players_public/{userId}": {
+      "schema": { "$ref": "#/entities/PublicPlayerProfile" },
+      "description": "Public player profile and leaderboard stats without any PII."
+    },
+    "/users_private/{userId}": {
+      "schema": { "$ref": "#/entities/PrivateUserAccount" },
+      "description": "Private user account storing email and personal settings, accessible only by owner."
+    },
+    "/users_private/{userId}/matches/{matchId}": {
+      "schema": { "$ref": "#/entities/MatchHistoryRecord" },
+      "description": "Immutable recent match history owned by the parent private user."
+    }
+  }
+}

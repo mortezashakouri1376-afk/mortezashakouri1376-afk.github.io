@@ -1,0 +1,86 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Vazirmatn", system-ui, -apple-system, sans-serif;
+  --font-display: "Lalezar", "Vazirmatn", system-ui, sans-serif;
+  --color-espresso-950: #120E0C;
+  --color-espresso-900: #1B1410;
+  --color-espresso-800: #261C16;
+  --color-espresso-700: #35271F;
+  --color-cream-100: #F5EDE3;
+  --color-cream-300: #D6C7B5;
+  --color-cream-500: #A3917E;
+  --color-amber-warm: #D98A36;
+  --color-amber-bright: #F0A94F;
+  --color-emerald-cafe: #2EA87E;
+  --color-crimson-cafe: #D9534F;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    font-family: var(--font-sans);
+    background-color: #120E0C;
+    color: #F5EDE3;
+    overflow-x: hidden;
+  }
+
+  /* Custom refined warm scrollbar */
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  ::-webkit-scrollbar-track {
+    background: rgba(18, 14, 12, 0.4);
+  }
+  ::-webkit-scrollbar-thumb {
+    background: rgba(217, 138, 54, 0.28);
+    border-radius: 999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: rgba(217, 138, 54, 0.5);
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Smooth GPU-only floating animation for reaction labels */
+@keyframes floatUpFade {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, 10px) scale(0.8);
+  }
+  18% {
+    opacity: 1;
+    transform: translate(-50%, -14px) scale(1.1);
+  }
+  80% {
+    opacity: 1;
+    transform: translate(-50%, -48px) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -72px) scale(0.92);
+  }
+}
+
+.animate-reaction-float {
+  animation: floatUpFade 2.1s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-reaction-float {
+    animation-duration: 0.4s;
+  }
+}
