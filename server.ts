@@ -10,6 +10,7 @@ import {
   REACTION_EMOJIS,
   WORD_CATEGORIES,
   type ChatMessage,
+  type ComboEvent,
   type GameMode,
   type GamePhase,
   type HistoryItem,
@@ -19,13 +20,27 @@ import {
   type RoomSettings,
   type RoomState,
   type RoundSummary,
+  type SpectatorState,
+  type TournamentChampion,
   type WordCategoryId,
 } from './shared/types.js';
-import { normalizePersian, pickRandomWord } from './shared/wordBank.js';
+import {
+  findBotClueByPrefix,
+  findCandidateWordsByPrefix,
+  normalizePersian,
+  pickRandomWord,
+} from './shared/wordBank.js';
 
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 const MAX_PLAYERS_PER_ROOM = 10;
+const MAX_BOTS_PER_ROOM = 3;
+
+const BOT_PERSONAS = [
+  { name: 'آوا (ربات)', avatar: '🦉', color: '#2EA87E' },
+  { name: 'سروش (ربات)', avatar: '🦊', color: '#5B9BD5' },
+  { name: 'نیما (ربات)', avatar: '🎭', color: '#9A7FD1' },
+] as const;
 
 interface ServerPlayer extends PlayerState {
   ws: WebSocket | null;
@@ -34,6 +49,12 @@ interface ServerPlayer extends PlayerState {
   lastChatAt: number;
   lastReactionAt: number;
   lastTypingAt: number;
+}
+
+interface ServerSpectator extends SpectatorState {
+  ws: WebSocket;
+  lastChatAt: number;
+  lastReactionAt: number;
 }
 
 interface ServerClue {
@@ -45,6 +66,7 @@ interface ServerClue {
   clueExpiresAt: number | null;
   connectorId: string | null;
   connectorName: string | null;
+  connectedAt: number | null;
   submittedBy: Map<string, string>;
 }
 
@@ -63,20 +85,28 @@ interface ServerRoom {
   clueTimer: NodeJS.Timeout | null;
   countdownTimer: NodeJS.Timeout | null;
   submitTimer: NodeJS.Timeout | null;
+  botTimer: NodeJS.Timeout | null;
   winnerMessage: string;
   lastRoundSummary: RoundSummary | null;
+  tableCombo: number;
+  usedClueWords: Set<string>;
+  tournamentFinished: boolean;
+  tournamentChampion: TournamentChampion | null;
   history: HistoryItem[];
   historySeq: number;
   chatLog: ChatMessage[];
   chatSeq: number;
   players: ServerPlayer[];
+  spectators: ServerSpectator[];
   createdAt: number;
+  lastActivityAt: number;
 }
 
 interface ClientSession {
   id: string;
   ws: WebSocket;
   roomCode: string | null;
+  isSpectator: boolean;
   subscribedLobby: boolean;
   isAlive: boolean;
 }
@@ -127,6 +157,30 @@ function sanitizeCategory(val: unknown): WordCategoryId {
   return valid ? (val as WordCategoryId) : 'general';
 }
 
+function sanitizeTournamentRounds(val: unknown): 0 | 3 | 5 {
+  return val === 3 || val === 5 ? val : 0;
+}
+
+function computeCountdownMs(room: ServerRoom): number {
+  const base = room.settings.mode === 'blitz' ? 3400 : 5000;
+  if (room.settings.tournamentRounds === 0) return base;
+  const pressure = Math.max(0, room.roundNumber - 1);
+  const reduction = pressure * 450;
+  return Math.max(2400, base - reduction);
+}
+
+function computeClueTimeoutMs(room: ServerRoom): number | null {
+  if (room.settings.mode === 'blitz') {
+    const pressure = room.settings.tournamentRounds > 0 ? (room.roundNumber - 1) * 3500 : 0;
+    return Math.max(18000, 35000 - pressure);
+  }
+  if (room.settings.tournamentRounds > 0) {
+    const pressure = (room.roundNumber - 1) * 5000;
+    return Math.max(25000, 45000 - pressure);
+  }
+  return null;
+}
+
 function sendRaw(ws: WebSocket | null, payload: unknown): void {
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
   try {
@@ -137,14 +191,14 @@ function sendRaw(ws: WebSocket | null, payload: unknown): void {
 }
 
 function sendToPlayer(player: ServerPlayer | undefined, payload: unknown): void {
-  if (!player) return;
+  if (!player || player.isBot) return;
   sendRaw(player.ws, payload);
 }
 
-function broadcastEvent(room: ServerRoom, payload: unknown, exceptPlayerId?: string): void {
+function broadcastEvent(room: ServerRoom, payload: unknown, exceptId?: string): void {
   const serialized = JSON.stringify(payload);
   for (const player of room.players) {
-    if (exceptPlayerId && player.id === exceptPlayerId) continue;
+    if (player.isBot || (exceptId && player.id === exceptId)) continue;
     if (player.ws && player.ws.readyState === WebSocket.OPEN) {
       try {
         player.ws.send(serialized);
@@ -153,14 +207,44 @@ function broadcastEvent(room: ServerRoom, payload: unknown, exceptPlayerId?: str
       }
     }
   }
+  for (const spec of room.spectators) {
+    if (exceptId && spec.id === exceptId) continue;
+    if (spec.ws && spec.ws.readyState === WebSocket.OPEN) {
+      try {
+        spec.ws.send(serialized);
+      } catch {
+        // Ignore
+      }
+    }
+  }
+}
+
+function emitComboEvent(
+  room: ServerRoom,
+  title: string,
+  subtitle: string,
+  multiplier: number,
+  bonusPoints: number,
+  kind: ComboEvent['kind']
+): void {
+  const event: ComboEvent = {
+    id: makeId(4),
+    title,
+    subtitle,
+    multiplier,
+    bonusPoints,
+    kind,
+    at: Date.now(),
+  };
+  broadcastEvent(room, { type: 'combo:event', event });
 }
 
 function buildPublicRooms(): PublicRoomSummary[] {
   const list: PublicRoomSummary[] = [];
   for (const room of rooms.values()) {
     if (!room.settings.isPublic) continue;
-    const activeCount = room.players.filter((p) => !p.disconnected).length;
-    if (activeCount === 0) continue;
+    const activeHumans = room.players.filter((p) => !p.isBot && !p.disconnected).length;
+    if (activeHumans === 0 && room.spectators.length === 0) continue;
     const host = room.players.find((p) => p.id === room.hostId) || room.players[0];
     list.push({
       code: room.code,
@@ -169,9 +253,11 @@ function buildPublicRooms(): PublicRoomSummary[] {
       mode: room.settings.mode,
       category: room.settings.category,
       phase: room.phase,
-      playerCount: activeCount,
+      playerCount: room.players.filter((p) => !p.disconnected).length,
+      spectatorCount: room.spectators.length,
       maxPlayers: MAX_PLAYERS_PER_ROOM,
       roundNumber: room.roundNumber,
+      tournamentRounds: room.settings.tournamentRounds,
     });
   }
   return list.sort((a, b) => b.playerCount - a.playerCount);
@@ -218,6 +304,10 @@ function buildRoomState(room: ServerRoom): RoomState {
     submittedPlayerIds: room.currentClue ? Array.from(room.currentClue.submittedBy.keys()) : [],
     winnerMessage: room.winnerMessage,
     lastRoundSummary: room.lastRoundSummary,
+    tableCombo: room.tableCombo,
+    dynamicPressureLevel: room.settings.tournamentRounds > 0 ? Math.max(0, room.roundNumber - 1) : 0,
+    tournamentFinished: room.tournamentFinished,
+    tournamentChampion: room.tournamentChampion,
     players: room.players.map((p) => ({
       id: p.id,
       name: p.name,
@@ -229,9 +319,17 @@ function buildRoomState(room: ServerRoom): RoomState {
       roundScore: p.roundScore,
       contactsCount: p.contactsCount,
       disconnectsCount: p.disconnectsCount,
+      streak: p.streak,
+      isBot: Boolean(p.isBot),
       disconnected: p.disconnected,
       inVoice: p.inVoice,
       muted: p.muted,
+    })),
+    spectators: room.spectators.map((s) => ({
+      id: s.id,
+      name: s.name,
+      avatar: s.avatar,
+      color: s.color,
     })),
     history: room.history,
     serverNow: Date.now(),
@@ -239,8 +337,8 @@ function buildRoomState(room: ServerRoom): RoomState {
 }
 
 function broadcastRoomState(room: ServerRoom): void {
-  const payload = { type: 'room:state', state: buildRoomState(room) };
-  broadcastEvent(room, payload);
+  room.lastActivityAt = Date.now();
+  broadcastEvent(room, { type: 'room:state', state: buildRoomState(room) });
 }
 
 function addHistory(
@@ -259,6 +357,13 @@ function addHistory(
   if (room.history.length > 70) room.history.shift();
 }
 
+function clearBotTimer(room: ServerRoom): void {
+  if (room.botTimer) {
+    clearTimeout(room.botTimer);
+    room.botTimer = null;
+  }
+}
+
 function clearRoomTimers(room: ServerRoom): void {
   if (room.clueTimer) {
     clearTimeout(room.clueTimer);
@@ -272,6 +377,12 @@ function clearRoomTimers(room: ServerRoom): void {
     clearTimeout(room.submitTimer);
     room.submitTimer = null;
   }
+  clearBotTimer(room);
+}
+
+function hasAnyHumans(room: ServerRoom): boolean {
+  const hasHumanPlayer = room.players.some((p) => !p.isBot && !p.disconnected);
+  return hasHumanPlayer || room.spectators.length > 0;
 }
 
 function pickNextHostId(room: ServerRoom): string | null {
@@ -283,6 +394,235 @@ function pickNextHostId(room: ServerRoom): string | null {
   const currentIdx = onlinePlayers.findIndex((p) => p.id === room.hostId);
   const nextIdx = currentIdx >= 0 ? (currentIdx + 1) % onlinePlayers.length : 0;
   return onlinePlayers[nextIdx].id;
+}
+
+function spawnBotInRoom(room: ServerRoom): ServerPlayer | null {
+  const existingBots = room.players.filter((p) => p.isBot);
+  if (existingBots.length >= MAX_BOTS_PER_ROOM || room.players.length >= MAX_PLAYERS_PER_ROOM) {
+    return null;
+  }
+  const usedNames = new Set(room.players.map((p) => p.name));
+  const persona = BOT_PERSONAS.find((b) => !usedNames.has(b.name)) || BOT_PERSONAS[existingBots.length % BOT_PERSONAS.length];
+  const bot: ServerPlayer = {
+    id: `bot_${makeId(4)}`,
+    name: persona.name,
+    avatar: persona.avatar,
+    color: persona.color,
+    photoURL: '',
+    uid: null,
+    score: 0,
+    roundScore: 0,
+    contactsCount: 0,
+    disconnectsCount: 0,
+    streak: 0,
+    isBot: true,
+    disconnected: false,
+    inVoice: false,
+    muted: false,
+    ws: null,
+    reconnectToken: '',
+    disconnectTimer: null,
+    lastChatAt: 0,
+    lastReactionAt: 0,
+    lastTypingAt: 0,
+  };
+  room.players.push(bot);
+  return bot;
+}
+
+// ── Shared Gameplay Action Helpers (used by both Humans & Smart Cafe Bots) ──
+
+function performPostClue(room: ServerRoom, author: ServerPlayer, clueText: string, underlyingWord: string): void {
+  clearRoomTimers(room);
+  const now = Date.now();
+  const timeoutMs = computeClueTimeoutMs(room);
+  room.usedClueWords.add(normalizePersian(underlyingWord));
+  room.currentClue = {
+    authorId: author.id,
+    authorName: author.name,
+    clueText,
+    underlyingWord,
+    createdAt: now,
+    clueExpiresAt: timeoutMs ? now + timeoutMs : null,
+    connectorId: null,
+    connectorName: null,
+    connectedAt: null,
+    submittedBy: new Map(),
+  };
+
+  if (timeoutMs) {
+    room.clueTimer = setTimeout(() => {
+      if (room.phase === 'clue' && room.currentClue && !room.currentClue.connectorId) {
+        room.tableCombo = 0;
+        addHistory(room, 'زمان سرنخ', 'مهلت کانتکت این سرنخ تمام شد و سرنخ سوخت.', 'fail');
+        room.currentClue = null;
+        broadcastRoomState(room);
+        scheduleBotActions(room);
+      }
+    }, timeoutMs);
+  }
+
+  addHistory(room, author.name, `سرنخ: «${clueText}»`, 'clue');
+  broadcastRoomState(room);
+  scheduleBotActions(room);
+}
+
+function performDisconnectGuess(room: ServerRoom, host: ServerPlayer, guess: string): void {
+  if (!room.currentClue) return;
+  const normGuess = normalizePersian(guess);
+  const normTarget = normalizePersian(room.currentClue.underlyingWord);
+  const normSecret = normalizePersian(room.secretWord);
+
+  const elapsedSinceTrigger = Date.now() - (room.currentClue.connectedAt || room.currentClue.createdAt);
+  const fastDisconnectBonus = elapsedSinceTrigger <= 2800 ? 10 : 0;
+
+  if (normGuess === normSecret && normTarget === normSecret) {
+    const pts = 15 + fastDisconnectBonus;
+    host.score += pts;
+    host.roundScore += pts;
+    host.disconnectsCount += 1;
+    host.streak += 1;
+    room.tableCombo = 0;
+    emitComboEvent(
+      room,
+      'دیس‌کانکت طلایی!',
+      `${host.name} کلمه مخفی را شکار کرد (+${pts} امتیاز)`,
+      1,
+      pts,
+      'disconnect'
+    );
+    finalizeRound(room, 'host', `میزبان کلمه «${room.secretWord}» را دیس‌کانکت کرد و برنده راند شد!`);
+    return;
+  }
+
+  if (normGuess === normTarget) {
+    clearRoomTimers(room);
+    room.countdownEndsAt = null;
+    host.streak += 1;
+    const streakBonus = host.streak >= 2 ? 5 : 0;
+    const pts = 15 + fastDisconnectBonus + streakBonus;
+    host.score += pts;
+    host.roundScore += pts;
+    host.disconnectsCount += 1;
+    room.tableCombo = 0;
+    for (const p of room.players) {
+      if (p.id !== host.id) p.streak = 0;
+    }
+    const bonusNote = fastDisconnectBonus > 0 ? ' (شامل جایزه سرعتی!)' : '';
+    addHistory(room, 'دیس‌کانکت', `میزبان «${guess}» را درست حدس زد (+${pts} امتیاز)${bonusNote} — سرنخ سوخت!`, 'disconnect');
+    emitComboEvent(
+      room,
+      fastDisconnectBonus > 0 ? 'دیس‌کانکت برق‌آسا!' : 'دیس‌کانکت موفق!',
+      `${host.name} ارتباط را قطع کرد (+${pts} امتیاز)`,
+      host.streak >= 2 ? 1.5 : 1,
+      pts,
+      'disconnect'
+    );
+    room.currentClue = null;
+    room.phase = 'clue';
+    broadcastRoomState(room);
+    scheduleBotActions(room);
+    return;
+  }
+
+  addHistory(room, 'تلاش میزبان', `حدس «${guess}» اشتباه بود!`, 'fail');
+  broadcastRoomState(room);
+}
+
+function performSubmitWord(room: ServerRoom, player: ServerPlayer, word: string): void {
+  const clue = room.currentClue;
+  if (!clue) return;
+  clue.submittedBy.set(player.id, word);
+  const authorWord = clue.submittedBy.get(clue.authorId);
+  const connectorWord = clue.connectorId ? clue.submittedBy.get(clue.connectorId) : undefined;
+
+  if (authorWord && connectorWord) {
+    clearRoomTimers(room);
+    room.submitEndsAt = null;
+    const authorPlayer = room.players.find((p) => p.id === clue.authorId);
+    const connectorPlayer = room.players.find((p) => p.id === clue.connectorId);
+
+    if (normalizePersian(authorWord) === normalizePersian(connectorWord)) {
+      room.tableCombo += 1;
+      const multiplier = room.tableCombo >= 3 ? 2 : room.tableCombo === 2 ? 1.5 : 1;
+      const speedBonus =
+        clue.connectedAt && clue.connectedAt - clue.createdAt <= 8000 ? 10 : 0;
+      const baseEarned = Math.round(20 * multiplier) + speedBonus;
+
+      if (authorPlayer) {
+        authorPlayer.streak += 1;
+        authorPlayer.score += baseEarned;
+        authorPlayer.roundScore += baseEarned;
+        authorPlayer.contactsCount += 1;
+      }
+      if (connectorPlayer) {
+        connectorPlayer.streak += 1;
+        connectorPlayer.score += baseEarned;
+        connectorPlayer.roundScore += baseEarned;
+        connectorPlayer.contactsCount += 1;
+      }
+      const hostPlayer = room.players.find((p) => p.id === room.hostId);
+      if (hostPlayer) hostPlayer.streak = 0;
+
+      const exactSecret = normalizePersian(authorWord) === normalizePersian(room.secretWord);
+      if (exactSecret) {
+        room.revealedLength = room.secretWord.length;
+      } else {
+        room.revealedLength = Math.min(room.revealedLength + 1, room.secretWord.length);
+      }
+
+      if (room.tableCombo >= 2 || speedBonus > 0) {
+        emitComboEvent(
+          room,
+          room.tableCombo >= 2 ? `کمبو ×${multiplier} تله‌پاتی!` : 'جایزه کانتکت سرعتی!',
+          `${clue.authorName} و ${clue.connectorName} همزمان گفتند «${authorWord}» (+${baseEarned})`,
+          multiplier,
+          baseEarned,
+          room.tableCombo >= 2 ? 'combo' : 'speed'
+        );
+      }
+
+      const allRevealed = exactSecret || room.revealedLength >= room.secretWord.length;
+      addHistory(
+        room,
+        'تله‌پاتی موفق',
+        `هر دو گفتند «${authorWord}» (+${baseEarned} امتیاز${room.tableCombo >= 2 ? ` · کمبو ×${multiplier}` : ''})! حروف فاش‌شده: «${room.secretWord.slice(0, room.revealedLength)}»`,
+        'success'
+      );
+
+      if (allRevealed) {
+        finalizeRound(
+          room,
+          'players',
+          `کلمه مخفی «${room.secretWord}» کشف شد! بازیکنان پیروز راند ${room.roundNumber} شدند.`,
+          [clue.authorId, clue.connectorId || '']
+        );
+        return;
+      }
+
+      room.currentClue = null;
+      room.phase = 'clue';
+      broadcastRoomState(room);
+      scheduleBotActions(room);
+    } else {
+      room.tableCombo = 0;
+      if (authorPlayer) authorPlayer.streak = 0;
+      if (connectorPlayer) connectorPlayer.streak = 0;
+      addHistory(
+        room,
+        'عدم تطابق',
+        `کلمات متفاوت بود (${clue.authorName}: «${authorWord}» | ${clue.connectorName}: «${connectorWord}»)`,
+        'fail'
+      );
+      room.currentClue = null;
+      room.phase = 'clue';
+      broadcastRoomState(room);
+      scheduleBotActions(room);
+    }
+  } else {
+    broadcastRoomState(room);
+    scheduleBotActions(room);
+  }
 }
 
 function finalizeRound(
@@ -311,6 +651,33 @@ function finalizeRound(
     if (host) {
       host.score += 40;
       host.roundScore += 40;
+    }
+  }
+
+  // Mini-Tournament Cup Championship check
+  if (
+    room.settings.tournamentRounds > 0 &&
+    winnerSide !== 'aborted' &&
+    room.roundNumber >= room.settings.tournamentRounds
+  ) {
+    room.tournamentFinished = true;
+    const sorted = [...room.players].sort((a, b) => b.score - a.score);
+    const champ = sorted[0];
+    if (champ) {
+      room.tournamentChampion = {
+        id: champ.id,
+        name: champ.name,
+        avatar: champ.avatar,
+        score: champ.score,
+      };
+      emitComboEvent(
+        room,
+        `قهرمان کاپ کافه: ${champ.name}!`,
+        `پایان مینی‌مسابقه ${room.settings.tournamentRounds} راندی با ${champ.score} امتیاز`,
+        3,
+        champ.score,
+        'champion'
+      );
     }
   }
 
@@ -352,7 +719,7 @@ function finalizeRound(
 
 function startCountdown(room: ServerRoom): void {
   clearRoomTimers(room);
-  const totalMs = room.settings.mode === 'blitz' ? 3000 : 5000;
+  const totalMs = computeCountdownMs(room);
   room.phase = 'countdown';
   room.countdownTotalMs = totalMs;
   room.countdownEndsAt = Date.now() + totalMs;
@@ -361,10 +728,11 @@ function startCountdown(room: ServerRoom): void {
   addHistory(
     room,
     'کانتکت',
-    `${connName} کانتکت زد! ${Math.round(totalMs / 1000)} ثانیه فرصت میزبان برای دیس‌کانکت.`,
+    `${connName} کانتکت زد! ${(totalMs / 1000).toFixed(1).replace('.0', '')} ثانیه فرصت میزبان برای دیس‌کانکت.`,
     'contact'
   );
   broadcastRoomState(room);
+  scheduleBotActions(room);
 
   room.countdownTimer = setTimeout(() => {
     if (room.phase !== 'countdown' || !room.currentClue) return;
@@ -374,18 +742,180 @@ function startCountdown(room: ServerRoom): void {
     room.currentClue.submittedBy = new Map();
     addHistory(room, 'تله‌پاتی', 'مهلت تمام شد! دو بازیکن کلمه ذهنشان را همزمان ثبت کنند.', 'system');
     broadcastRoomState(room);
+    scheduleBotActions(room);
 
     room.submitTimer = setTimeout(() => {
       if (room.phase === 'submit' && room.currentClue) {
+        room.tableCombo = 0;
         addHistory(room, 'سیستم', 'مهلت ثبت کلمه تمام شد و این سرنخ لغو گردید.', 'fail');
         room.currentClue = null;
         room.phase = 'clue';
         room.submitEndsAt = null;
         room.submitTimer = null;
         broadcastRoomState(room);
+        scheduleBotActions(room);
       }
     }, 25000);
   }, totalMs);
+}
+
+// ── Smart Persian Cafe Bot Engine (Server-Authoritative, Zero Latency) ──
+
+function scheduleBotActions(room: ServerRoom): void {
+  clearBotTimer(room);
+  if (!rooms.has(room.code)) return;
+
+  const bots = room.players.filter((p) => p.isBot);
+  if (bots.length === 0) return;
+
+  const host = room.players.find((p) => p.id === room.hostId);
+
+  // 1. Bot is Host in Setup -> pick word & start round automatically
+  if (room.phase === 'setup' && host?.isBot) {
+    room.botTimer = setTimeout(() => {
+      if (!rooms.has(room.code) || room.phase !== 'setup' || room.hostId !== host.id) return;
+      const picked = pickRandomWord(room.settings.category);
+      room.secretWord = picked;
+      room.revealedLength = 1;
+      room.phase = 'clue';
+      room.currentClue = null;
+      room.lastRoundSummary = null;
+      room.usedClueWords.clear();
+      room.tournamentFinished = false;
+      room.tournamentChampion = null;
+      for (const p of room.players) {
+        p.roundScore = 0;
+        p.contactsCount = 0;
+        p.disconnectsCount = 0;
+      }
+      addHistory(room, host.name, `کلمه مخفی انتخاب شد! راند ${room.roundNumber} با حرف «${picked[0]}» شروع شد.`, 'system');
+      broadcastRoomState(room);
+      broadcastLobbyRooms();
+      scheduleBotActions(room);
+    }, 1500);
+    return;
+  }
+
+  // 2. Phase Clue & No Active Clue -> a non-host bot thinks & posts a real Persian clue
+  if (room.phase === 'clue' && !room.currentClue) {
+    const guesserBots = bots.filter((b) => b.id !== room.hostId);
+    if (guesserBots.length === 0) return;
+    const prefix = room.secretWord.slice(0, room.revealedLength);
+
+    // Give human guessers a brief window (4.5s) to post first if humans are guessing; faster (2.2s) if only bots are guessing
+    const humanGuessers = room.players.filter((p) => !p.isBot && !p.disconnected && p.id !== room.hostId);
+    const delayMs = humanGuessers.length > 0 ? 5200 : 2100;
+
+    room.botTimer = setTimeout(() => {
+      if (!rooms.has(room.code) || room.phase !== 'clue' || room.currentClue) return;
+      const bot = guesserBots[Math.floor(Math.random() * guesserBots.length)];
+      const found = findBotClueByPrefix(room.settings.category, prefix, room.usedClueWords);
+      if (found) {
+        performPostClue(room, bot, found.clue, found.word);
+      } else {
+        // Fallback: guess the secret word itself with a subtle riddle if prefix is long
+        const fallbackClue = `کلمه‌ای که با «${prefix}» شروع می‌شود و الان روی میز است!`;
+        performPostClue(room, bot, fallbackClue, room.secretWord);
+      }
+    }, delayMs);
+    return;
+  }
+
+  // 3. Phase Clue & Active Clue exists -> another bot may hit Contact (enables 2-player & solo play!)
+  if (room.phase === 'clue' && room.currentClue && !room.currentClue.connectorId) {
+    const eligibleBots = bots.filter(
+      (b) => b.id !== room.hostId && b.id !== room.currentClue?.authorId
+    );
+    if (eligibleBots.length === 0) return;
+
+    const authorIsHuman = !room.players.find((p) => p.id === room.currentClue?.authorId)?.isBot;
+    const delayMs = authorIsHuman ? 2400 + Math.random() * 1400 : 3800 + Math.random() * 1800;
+
+    room.botTimer = setTimeout(() => {
+      if (!rooms.has(room.code) || room.phase !== 'clue' || !room.currentClue || room.currentClue.connectorId) {
+        return;
+      }
+      const connectorBot = eligibleBots[Math.floor(Math.random() * eligibleBots.length)];
+      room.currentClue.connectorId = connectorBot.id;
+      room.currentClue.connectorName = connectorBot.name;
+      room.currentClue.connectedAt = Date.now();
+      // Occasional fun table reaction from bot
+      if (Math.random() < 0.45) {
+        broadcastEvent(room, {
+          type: 'reaction:burst',
+          reaction: {
+            id: makeId(4),
+            playerId: connectorBot.id,
+            playerName: connectorBot.name,
+            emoji: '⚡',
+            color: connectorBot.color,
+            at: Date.now(),
+          },
+        });
+      }
+      startCountdown(room);
+    }, delayMs);
+    return;
+  }
+
+  // 4. Phase Countdown & Bot is Host -> fair timed Disconnect attempt
+  if (room.phase === 'countdown' && host?.isBot && room.currentClue) {
+    const waitMs = Math.max(900, Math.min(room.countdownTotalMs - 700, 1400 + Math.random() * 1200));
+    room.botTimer = setTimeout(() => {
+      if (!rooms.has(room.code) || room.phase !== 'countdown' || !room.currentClue || room.hostId !== host.id) {
+        return;
+      }
+      const prefix = room.secretWord.slice(0, room.revealedLength);
+      const candidates = findCandidateWordsByPrefix(prefix);
+      // Fair 26% exact disconnect chance so bot host feels smart yet very beatable
+      if (Math.random() < 0.26) {
+        performDisconnectGuess(room, host, room.currentClue.underlyingWord);
+      } else if (candidates.length > 0) {
+        const wrongChoices = candidates.filter(
+          (w) => normalizePersian(w) !== normalizePersian(room.currentClue!.underlyingWord)
+        );
+        if (wrongChoices.length > 0) {
+          const guess = wrongChoices[Math.floor(Math.random() * wrongChoices.length)];
+          performDisconnectGuess(room, host, guess);
+        }
+      }
+    }, waitMs);
+    return;
+  }
+
+  // 5. Phase Submit -> any bot involved in author/connector submits smoothly
+  if (room.phase === 'submit' && room.currentClue) {
+    const clue = room.currentClue;
+    const pendingBotIds = [clue.authorId, clue.connectorId].filter((id): id is string => {
+      if (!id) return false;
+      const p = room.players.find((pl) => pl.id === id);
+      return Boolean(p?.isBot && !clue.submittedBy.has(id));
+    });
+    if (pendingBotIds.length === 0) return;
+
+    room.botTimer = setTimeout(() => {
+      if (!rooms.has(room.code) || room.phase !== 'submit' || !room.currentClue) return;
+      const botId = pendingBotIds[0];
+      const bot = room.players.find((p) => p.id === botId);
+      if (!bot || room.currentClue.submittedBy.has(bot.id)) return;
+
+      if (bot.id === room.currentClue.authorId) {
+        performSubmitWord(room, bot, room.currentClue.underlyingWord);
+      } else {
+        // Bot connector has a fun ~78% telepathy accuracy to keep solo/practice rounds lively
+        const prefix = room.secretWord.slice(0, room.revealedLength);
+        if (Math.random() < 0.78) {
+          performSubmitWord(room, bot, room.currentClue.underlyingWord);
+        } else {
+          const alts = findCandidateWordsByPrefix(prefix).filter(
+            (w) => normalizePersian(w) !== normalizePersian(room.currentClue!.underlyingWord)
+          );
+          const pick = alts.length > 0 ? alts[Math.floor(Math.random() * alts.length)] : room.currentClue.underlyingWord;
+          performSubmitWord(room, bot, pick);
+        }
+      }
+    }, 1050 + Math.random() * 650);
+  }
 }
 
 function removePlayerPermanently(room: ServerRoom, playerId: string, reasonText: string): void {
@@ -413,7 +943,8 @@ function removePlayerPermanently(room: ServerRoom, playerId: string, reasonText:
   const wasHost = room.hostId === playerId;
   room.players = room.players.filter((p) => p.id !== playerId);
 
-  if (room.players.length === 0) {
+  // Destroy room if no humans remain (prevents bot-only ghost rooms!)
+  if (!hasAnyHumans(room)) {
     clearRoomTimers(room);
     rooms.delete(room.code);
     broadcastLobbyRooms();
@@ -422,8 +953,9 @@ function removePlayerPermanently(room: ServerRoom, playerId: string, reasonText:
 
   addHistory(room, 'سیستم', `${player.name} ${reasonText}`, 'system');
 
-  if (wasHost) {
-    const onlineNext = room.players.find((p) => !p.disconnected) || room.players[0];
+  if (wasHost && room.players.length > 0) {
+    const onlineHuman = room.players.find((p) => !p.isBot && !p.disconnected);
+    const onlineNext = onlineHuman || room.players.find((p) => !p.disconnected) || room.players[0];
     room.hostId = onlineNext.id;
     clearRoomTimers(room);
     room.currentClue = null;
@@ -437,13 +969,31 @@ function removePlayerPermanently(room: ServerRoom, playerId: string, reasonText:
 
   broadcastRoomState(room);
   broadcastLobbyRooms();
+  scheduleBotActions(room);
 }
 
 function handleClientLeave(client: ClientSession, connectionLost: boolean): void {
   if (!client.roomCode) return;
   const room = rooms.get(client.roomCode);
+  const wasSpectator = client.isSpectator;
   client.roomCode = null;
+  client.isSpectator = false;
   if (!room) return;
+
+  if (wasSpectator) {
+    const before = room.spectators.length;
+    room.spectators = room.spectators.filter((s) => s.id !== client.id);
+    if (room.spectators.length !== before) {
+      if (!hasAnyHumans(room)) {
+        clearRoomTimers(room);
+        rooms.delete(room.code);
+      } else {
+        broadcastRoomState(room);
+      }
+      broadcastLobbyRooms();
+    }
+    return;
+  }
 
   const player = room.players.find((p) => p.id === client.id);
   if (!player) return;
@@ -495,17 +1045,19 @@ function handleMessage(client: ClientSession, msg: Record<string, unknown>): voi
     return sendRaw(client.ws, { type: 'lobby:rooms', rooms: buildPublicRooms() });
   }
 
-  // Create room
-  if (msg.type === 'room:create') {
+  // Create room (or instant solo practice with 2 Smart Cafe Bots)
+  if (msg.type === 'room:create' || msg.type === 'room:create_solo') {
     if (client.roomCode) handleClientLeave(client, false);
 
+    const isSolo = msg.type === 'room:create_solo';
     const name = String(msg.name ?? '').trim().slice(0, 18) || 'میزبان';
-    const mode = sanitizeMode(msg.mode);
+    const mode = sanitizeMode(isSolo ? 'classic' : msg.mode);
     const category = sanitizeCategory(msg.category);
-    const isPublic = msg.isPublic !== false;
+    const isPublic = isSolo ? false : msg.isPublic !== false;
     const autoRotateHost = msg.autoRotateHost !== false;
+    const tournamentRounds = sanitizeTournamentRounds(isSolo ? 3 : msg.tournamentRounds);
     const rawTitle = String(msg.title ?? '').trim().slice(0, 32);
-    const title = rawTitle || `میز ${name}`;
+    const title = rawTitle || (isSolo ? `تمرین کافه ${name}` : `میز ${name}`);
     const photoURL = typeof msg.photoURL === 'string' ? msg.photoURL.slice(0, 512) : '';
     const uid = typeof msg.uid === 'string' ? msg.uid.slice(0, 128) : null;
 
@@ -524,6 +1076,8 @@ function handleMessage(client: ClientSession, msg: Record<string, unknown>): voi
       roundScore: 0,
       contactsCount: 0,
       disconnectsCount: 0,
+      streak: 0,
+      isBot: false,
       disconnected: false,
       inVoice: false,
       muted: false,
@@ -537,7 +1091,7 @@ function handleMessage(client: ClientSession, msg: Record<string, unknown>): voi
 
     const room: ServerRoom = {
       code,
-      settings: { title, isPublic, mode, category, autoRotateHost },
+      settings: { title, isPublic, mode, category, autoRotateHost, tournamentRounds },
       roundNumber: 1,
       hostId: hostPlayer.id,
       secretWord: '',
@@ -545,38 +1099,59 @@ function handleMessage(client: ClientSession, msg: Record<string, unknown>): voi
       phase: 'setup',
       currentClue: null,
       countdownEndsAt: null,
-      countdownTotalMs: mode === 'blitz' ? 3000 : 5000,
+      countdownTotalMs: mode === 'blitz' ? 3400 : 5000,
       submitEndsAt: null,
       clueTimer: null,
       countdownTimer: null,
       submitTimer: null,
+      botTimer: null,
       winnerMessage: '',
       lastRoundSummary: null,
+      tableCombo: 0,
+      usedClueWords: new Set(),
+      tournamentFinished: false,
+      tournamentChampion: null,
       history: [],
       historySeq: 0,
       chatLog: [],
       chatSeq: 0,
       players: [hostPlayer],
+      spectators: [],
       createdAt: Date.now(),
+      lastActivityAt: Date.now(),
     };
+
+    if (isSolo) {
+      const bot1 = spawnBotInRoom(room);
+      const bot2 = spawnBotInRoom(room);
+      // Let bot1 host round 1 so the human immediately jumps into guessing action!
+      if (bot1) {
+        room.hostId = bot1.id;
+        addHistory(room, 'کافه هوشمند', `${bot1.name} و ${bot2?.name || 'ربات'} پشت میز نشستند. بازی تمرینی ۳ راندی آماده است!`, 'system');
+      }
+    } else {
+      addHistory(room, 'میزبان کافه', `اتاق «${title}» ساخته شد.`, 'system');
+    }
 
     rooms.set(code, room);
     client.roomCode = code;
-    addHistory(room, 'میزبان کافه', `اتاق «${title}» ساخته شد.`, 'system');
+    client.isSpectator = false;
 
     sendRaw(client.ws, {
       type: 'room:joined',
       playerId: hostPlayer.id,
       roomCode: code,
       reconnectToken,
+      isSpectator: false,
       chatLog: room.chatLog,
     });
     broadcastRoomState(room);
     broadcastLobbyRooms();
+    scheduleBotActions(room);
     return;
   }
 
-  // Join room
+  // Join room as Player
   if (msg.type === 'room:join') {
     const code = String(msg.roomCode ?? '').trim().toUpperCase().slice(0, 4);
     const room = rooms.get(code);
@@ -584,7 +1159,7 @@ function handleMessage(client: ClientSession, msg: Record<string, unknown>): voi
       return sendRaw(client.ws, { type: 'error', message: 'اتاقی با این کد پیدا نشد.' });
     }
     if (room.players.length >= MAX_PLAYERS_PER_ROOM) {
-      return sendRaw(client.ws, { type: 'error', message: 'ظرفیت این میز تکمیل شده است.' });
+      return sendRaw(client.ws, { type: 'error', message: 'ظرفیت میز تکمیل است؛ می‌توانید به‌عنوان تماشاگر وارد شوید.' });
     }
 
     if (client.roomCode) handleClientLeave(client, false);
@@ -606,6 +1181,8 @@ function handleMessage(client: ClientSession, msg: Record<string, unknown>): voi
       roundScore: 0,
       contactsCount: 0,
       disconnectsCount: 0,
+      streak: 0,
+      isBot: false,
       disconnected: false,
       inVoice: false,
       muted: false,
@@ -619,6 +1196,7 @@ function handleMessage(client: ClientSession, msg: Record<string, unknown>): voi
 
     room.players.push(player);
     client.roomCode = code;
+    client.isSpectator = false;
     addHistory(room, 'ورود', `${player.name} پشت میز نشست.`, 'system');
 
     sendRaw(client.ws, {
@@ -626,6 +1204,46 @@ function handleMessage(client: ClientSession, msg: Record<string, unknown>): voi
       playerId: player.id,
       roomCode: code,
       reconnectToken,
+      isSpectator: false,
+      chatLog: room.chatLog,
+    });
+    broadcastRoomState(room);
+    broadcastLobbyRooms();
+    return;
+  }
+
+  // Join room as Live Spectator
+  if (msg.type === 'room:spectate') {
+    const code = String(msg.roomCode ?? '').trim().toUpperCase().slice(0, 4);
+    const room = rooms.get(code);
+    if (!room) {
+      return sendRaw(client.ws, { type: 'error', message: 'اتاقی با این کد پیدا نشد.' });
+    }
+    if (client.roomCode) handleClientLeave(client, false);
+
+    const name = String(msg.name ?? '').trim().slice(0, 18) || 'تماشاگر';
+    const { avatar, color } = pickAppearance(msg.avatar, msg.color, room);
+
+    const spectator: ServerSpectator = {
+      id: client.id,
+      name,
+      avatar,
+      color,
+      ws: client.ws,
+      lastChatAt: 0,
+      lastReactionAt: 0,
+    };
+
+    room.spectators.push(spectator);
+    client.roomCode = code;
+    client.isSpectator = true;
+
+    sendRaw(client.ws, {
+      type: 'room:joined',
+      playerId: spectator.id,
+      roomCode: code,
+      reconnectToken: '',
+      isSpectator: true,
       chatLog: room.chatLog,
     });
     broadcastRoomState(room);
@@ -642,7 +1260,7 @@ function handleMessage(client: ClientSession, msg: Record<string, unknown>): voi
       return sendRaw(client.ws, { type: 'room:rejoin_failed', message: 'اتاق منقضی شده است.' });
     }
 
-    const existingPlayer = room.players.find((p) => p.reconnectToken === token && token.length > 0);
+    const existingPlayer = room.players.find((p) => !p.isBot && p.reconnectToken === token && token.length > 0);
     if (!existingPlayer) {
       return sendRaw(client.ws, { type: 'room:rejoin_failed', message: 'نشست قبلی پیدا نشد.' });
     }
@@ -656,6 +1274,7 @@ function handleMessage(client: ClientSession, msg: Record<string, unknown>): voi
     existingPlayer.disconnected = false;
     client.id = existingPlayer.id;
     client.roomCode = code;
+    client.isSpectator = false;
 
     addHistory(room, 'اتصال', `${existingPlayer.name} دوباره وصل شد.`, 'system');
     sendRaw(client.ws, {
@@ -663,6 +1282,7 @@ function handleMessage(client: ClientSession, msg: Record<string, unknown>): voi
       playerId: existingPlayer.id,
       roomCode: code,
       reconnectToken: existingPlayer.reconnectToken,
+      isSpectator: false,
       chatLog: room.chatLog,
       rejoined: true,
     });
@@ -684,28 +1304,79 @@ function handleMessage(client: ClientSession, msg: Record<string, unknown>): voi
   const room = rooms.get(client.roomCode);
   if (!room) {
     client.roomCode = null;
+    client.isSpectator = false;
     return sendRaw(client.ws, { type: 'error', message: 'اتاق پیدا نشد.' });
   }
 
-  const me = room.players.find((p) => p.id === client.id);
-  if (!me) {
-    return sendRaw(client.ws, { type: 'error', message: 'بازیکن در اتاق یافت نشد.' });
+  // Spectator upgrades to a Player seat!
+  if (msg.type === 'room:take_seat') {
+    if (!client.isSpectator) return;
+    if (room.players.length >= MAX_PLAYERS_PER_ROOM) {
+      return sendRaw(client.ws, { type: 'error', message: 'در حال حاضر صندلی خالی پشت میز وجود ندارد.' });
+    }
+    const spec = room.spectators.find((s) => s.id === client.id);
+    if (!spec) return;
+
+    room.spectators = room.spectators.filter((s) => s.id !== client.id);
+    const reconnectToken = makeId(12);
+    const player: ServerPlayer = {
+      id: client.id,
+      name: spec.name,
+      avatar: spec.avatar,
+      color: spec.color,
+      photoURL: typeof msg.photoURL === 'string' ? msg.photoURL.slice(0, 512) : '',
+      uid: typeof msg.uid === 'string' ? msg.uid.slice(0, 128) : null,
+      score: 0,
+      roundScore: 0,
+      contactsCount: 0,
+      disconnectsCount: 0,
+      streak: 0,
+      isBot: false,
+      disconnected: false,
+      inVoice: false,
+      muted: false,
+      ws: client.ws,
+      reconnectToken,
+      disconnectTimer: null,
+      lastChatAt: spec.lastChatAt,
+      lastReactionAt: spec.lastReactionAt,
+      lastTypingAt: 0,
+    };
+    room.players.push(player);
+    client.isSpectator = false;
+    addHistory(room, 'ورود', `${player.name} از جایگاه تماشاگران پشت میز نشست.`, 'system');
+    sendRaw(client.ws, {
+      type: 'room:joined',
+      playerId: player.id,
+      roomCode: room.code,
+      reconnectToken,
+      isSpectator: false,
+      chatLog: room.chatLog,
+    });
+    broadcastRoomState(room);
+    broadcastLobbyRooms();
+    return;
   }
 
-  const isHost = room.hostId === me.id;
+  const mePlayer = room.players.find((p) => p.id === client.id);
+  const meSpec = room.spectators.find((s) => s.id === client.id);
+  const actor = mePlayer || meSpec;
+  if (!actor) {
+    return sendRaw(client.ws, { type: 'error', message: 'حضور شما در اتاق یافت نشد.' });
+  }
 
-  // Lightweight Delta Chat Message
+  // Delta Chat Message (allowed for both Players & Spectators)
   if (msg.type === 'chat:send') {
     const text = String(msg.text ?? '').trim();
     if (!text) return;
     if (text.length > 240) {
-      return sendToPlayer(me, { type: 'error', message: 'پیام حداکثر ۲۴۰ کاراکتر است.' });
+      return sendRaw(client.ws, { type: 'error', message: 'پیام حداکثر ۲۴۰ کاراکتر است.' });
     }
     const now = Date.now();
-    if (now - me.lastChatAt < 500) {
-      return sendToPlayer(me, { type: 'error', message: 'کمی آهسته‌تر پیام بفرستید.' });
+    if (now - actor.lastChatAt < 500) {
+      return sendRaw(client.ws, { type: 'error', message: 'کمی آهسته‌تر پیام بفرستید.' });
     }
-    me.lastChatAt = now;
+    actor.lastChatAt = now;
 
     let replyTo: ChatMessage['replyTo'] = null;
     if (typeof msg.replyToId === 'number') {
@@ -721,10 +1392,10 @@ function handleMessage(client: ClientSession, msg: Record<string, unknown>): voi
 
     const message: ChatMessage = {
       id: ++room.chatSeq,
-      playerId: me.id,
-      name: me.name,
-      avatar: me.avatar,
-      color: me.color,
+      playerId: actor.id,
+      name: meSpec ? `${actor.name} (تماشاگر)` : actor.name,
+      avatar: actor.avatar,
+      color: actor.color,
       text,
       at: now,
       replyTo,
@@ -732,44 +1403,56 @@ function handleMessage(client: ClientSession, msg: Record<string, unknown>): voi
 
     room.chatLog.push(message);
     if (room.chatLog.length > 180) room.chatLog.shift();
-
-    // Delta event: send ONLY the new chat message!
     broadcastEvent(room, { type: 'chat:new', message });
     return;
   }
 
-  // Typing indicator (lightweight ephemeral broadcast)
-  if (msg.type === 'chat:typing') {
-    const now = Date.now();
-    if (msg.isTyping && now - me.lastTypingAt < 1200) return;
-    me.lastTypingAt = now;
-    broadcastEvent(
-      room,
-      { type: 'chat:typing', playerId: me.id, name: me.name, isTyping: Boolean(msg.isTyping) },
-      me.id
-    );
-    return;
-  }
-
-  // 3D Floating Table Reaction
+  // 3D Floating Table Reaction (supports optional targetPlayerId when clicking a player's cup!)
   if (msg.type === 'reaction:send') {
     const emoji = String(msg.emoji ?? '');
     if (!(REACTION_EMOJIS as readonly string[]).includes(emoji)) return;
     const now = Date.now();
-    if (now - me.lastReactionAt < 700) return;
-    me.lastReactionAt = now;
+    if (now - actor.lastReactionAt < 650) return;
+    actor.lastReactionAt = now;
+
+    const targetPlayerId =
+      typeof msg.targetPlayerId === 'string' && room.players.some((p) => p.id === msg.targetPlayerId)
+        ? msg.targetPlayerId
+        : null;
 
     const burst: ReactionBurst = {
       id: makeId(4),
-      playerId: me.id,
-      playerName: me.name,
+      playerId: actor.id,
+      playerName: actor.name,
       emoji,
-      color: me.color,
+      color: actor.color,
+      targetPlayerId,
       at: now,
     };
     broadcastEvent(room, { type: 'reaction:burst', reaction: burst });
     return;
   }
+
+  // Typing indicator (silent ignore for spectators/after leave)
+  if (msg.type === 'chat:typing') {
+    if (!mePlayer) return;
+    const now = Date.now();
+    if (msg.isTyping && now - mePlayer.lastTypingAt < 1200) return;
+    mePlayer.lastTypingAt = now;
+    broadcastEvent(
+      room,
+      { type: 'chat:typing', playerId: mePlayer.id, name: mePlayer.name, isTyping: Boolean(msg.isTyping) },
+      mePlayer.id
+    );
+    return;
+  }
+
+  // Remaining gameplay actions require seated player
+  if (!mePlayer) {
+    return sendRaw(client.ws, { type: 'error', message: 'برای انجام این کار ابتدا پشت میز بنشینید.' });
+  }
+  const me = mePlayer;
+  const isHost = room.hostId === me.id;
 
   // Voice Chat state & WebRTC Signaling
   if (msg.type === 'voice:state') {
@@ -781,34 +1464,42 @@ function handleMessage(client: ClientSession, msg: Record<string, unknown>): voi
 
   if (msg.type === 'voice:signal') {
     const targetId = String(msg.to ?? '');
-    const target = room.players.find((p) => p.id === targetId);
+    const target = room.players.find((p) => p.id === targetId && !p.isBot);
     if (!target) return;
     sendToPlayer(target, { type: 'voice:signal', from: me.id, signal: msg.signal });
     return;
   }
 
-  // Host requests a random Persian word suggestion from selected category
+  // Add / Remove Smart Cafe Bot (available to Host in setup or ended phase)
+  if (msg.type === 'room:add_bot') {
+    if (!isHost) {
+      return sendToPlayer(me, { type: 'error', message: 'فقط میزبان می‌تواند ربات به میز اضافه کند.' });
+    }
+    const bot = spawnBotInRoom(room);
+    if (!bot) {
+      return sendToPlayer(me, { type: 'error', message: 'حداکثر ۳ ربات یا ظرفیت کامل میز پر شده است.' });
+    }
+    addHistory(room, 'کافه هوشمند', `${bot.name} برای بازی پشت میز نشست.`, 'system');
+    broadcastRoomState(room);
+    broadcastLobbyRooms();
+    scheduleBotActions(room);
+    return;
+  }
+
+  if (msg.type === 'room:remove_bot') {
+    if (!isHost) return;
+    const bots = room.players.filter((p) => p.isBot);
+    if (bots.length === 0) return;
+    const targetBot = bots[bots.length - 1];
+    removePlayerPermanently(room, targetBot.id, 'توسط میزبان از میز برداشته شد.');
+    return;
+  }
+
+  // Host requests a random Persian word suggestion
   if (msg.type === 'room:suggest_word') {
     if (!isHost) return;
     const suggestion = pickRandomWord(room.settings.category);
     sendToPlayer(me, { type: 'room:word_suggestion', word: suggestion });
-    return;
-  }
-
-  // Host updates room settings during setup
-  if (msg.type === 'room:update_settings') {
-    if (!isHost || room.phase !== 'setup') return;
-    room.settings = {
-      ...room.settings,
-      mode: sanitizeMode(msg.mode ?? room.settings.mode),
-      category: sanitizeCategory(msg.category ?? room.settings.category),
-      autoRotateHost:
-        typeof msg.autoRotateHost === 'boolean' ? msg.autoRotateHost : room.settings.autoRotateHost,
-      isPublic: typeof msg.isPublic === 'boolean' ? msg.isPublic : room.settings.isPublic,
-    };
-    room.countdownTotalMs = room.settings.mode === 'blitz' ? 3000 : 5000;
-    broadcastRoomState(room);
-    broadcastLobbyRooms();
     return;
   }
 
@@ -841,6 +1532,9 @@ function handleMessage(client: ClientSession, msg: Record<string, unknown>): voi
     room.phase = 'clue';
     room.currentClue = null;
     room.lastRoundSummary = null;
+    room.usedClueWords.clear();
+    room.tournamentFinished = false;
+    room.tournamentChampion = null;
     for (const p of room.players) {
       p.roundScore = 0;
       p.contactsCount = 0;
@@ -849,6 +1543,7 @@ function handleMessage(client: ClientSession, msg: Record<string, unknown>): voi
     addHistory(room, 'شروع راند', `راند ${room.roundNumber} آغاز شد! حرف اول: «${room.secretWord[0]}»`, 'system');
     broadcastRoomState(room);
     broadcastLobbyRooms();
+    scheduleBotActions(room);
     return;
   }
 
@@ -878,33 +1573,7 @@ function handleMessage(client: ClientSession, msg: Record<string, unknown>): voi
       });
     }
 
-    clearRoomTimers(room);
-    const now = Date.now();
-    const blitzClueMs = room.settings.mode === 'blitz' ? 35000 : null;
-    room.currentClue = {
-      authorId: me.id,
-      authorName: me.name,
-      clueText,
-      underlyingWord,
-      createdAt: now,
-      clueExpiresAt: blitzClueMs ? now + blitzClueMs : null,
-      connectorId: null,
-      connectorName: null,
-      submittedBy: new Map(),
-    };
-
-    if (blitzClueMs) {
-      room.clueTimer = setTimeout(() => {
-        if (room.phase === 'clue' && room.currentClue && !room.currentClue.connectorId) {
-          addHistory(room, 'زمان بلیتز', 'مهلت کانتکت این سرنخ تمام شد و سرنخ سوخت.', 'fail');
-          room.currentClue = null;
-          broadcastRoomState(room);
-        }
-      }, blitzClueMs);
-    }
-
-    addHistory(room, me.name, `سرنخ: «${clueText}»`, 'clue');
-    broadcastRoomState(room);
+    performPostClue(room, me, clueText, underlyingWord);
     return;
   }
 
@@ -922,6 +1591,7 @@ function handleMessage(client: ClientSession, msg: Record<string, unknown>): voi
 
     room.currentClue.connectorId = me.id;
     room.currentClue.connectorName = me.name;
+    room.currentClue.connectedAt = Date.now();
     startCountdown(room);
     return;
   }
@@ -934,46 +1604,17 @@ function handleMessage(client: ClientSession, msg: Record<string, unknown>): voi
     if (!['clue', 'countdown'].includes(room.phase) || !room.currentClue) {
       return sendToPlayer(me, { type: 'error', message: 'در این لحظه امکان دیس‌کانکت نیست.' });
     }
-
     const guess = String(msg.guess ?? '').trim().slice(0, 40);
     if (!guess) return;
-
-    const normGuess = normalizePersian(guess);
-    const normTarget = normalizePersian(room.currentClue.underlyingWord);
-    const normSecret = normalizePersian(room.secretWord);
-
-    if (normGuess === normSecret && normTarget === normSecret) {
-      me.score += 15;
-      me.roundScore += 15;
-      me.disconnectsCount += 1;
-      finalizeRound(room, 'host', `میزبان کلمه «${room.secretWord}» را دیس‌کانکت کرد و برنده راند شد!`);
-      return;
-    }
-
-    if (normGuess === normTarget) {
-      clearRoomTimers(room);
-      room.countdownEndsAt = null;
-      me.score += 15;
-      me.roundScore += 15;
-      me.disconnectsCount += 1;
-      addHistory(room, 'دیس‌کانکت', `میزبان «${guess}» را درست حدس زد (+۱۵ امتیاز) — سرنخ سوخت!`, 'disconnect');
-      room.currentClue = null;
-      room.phase = 'clue';
-      broadcastRoomState(room);
-      return;
-    }
-
-    addHistory(room, 'تلاش میزبان', `حدس «${guess}» اشتباه بود!`, 'fail');
-    broadcastRoomState(room);
+    performDisconnectGuess(room, me, guess);
     return;
   }
 
-  // Blind simultaneous submission by author & connector
+  // Blind simultaneous submission
   if (msg.type === 'room:submit_word') {
     if (room.phase !== 'submit' || !room.currentClue) {
       return sendToPlayer(me, { type: 'error', message: 'الان زمان ثبت کلمه نهایی نیست.' });
     }
-
     const clue = room.currentClue;
     if (me.id !== clue.authorId && me.id !== clue.connectorId) {
       return sendToPlayer(me, { type: 'error', message: 'فقط طراح سرنخ و کانتکت‌زننده کلمه را ثبت می‌کنند.' });
@@ -999,82 +1640,38 @@ function handleMessage(client: ClientSession, msg: Record<string, unknown>): voi
       });
     }
 
-    clue.submittedBy.set(me.id, word);
-    const authorWord = clue.submittedBy.get(clue.authorId);
-    const connectorWord = clue.connectorId ? clue.submittedBy.get(clue.connectorId) : undefined;
-
-    if (authorWord && connectorWord) {
-      clearRoomTimers(room);
-      room.submitEndsAt = null;
-      const authorPlayer = room.players.find((p) => p.id === clue.authorId);
-      const connectorPlayer = room.players.find((p) => p.id === clue.connectorId);
-
-      if (normalizePersian(authorWord) === normalizePersian(connectorWord)) {
-        if (authorPlayer) {
-          authorPlayer.score += 20;
-          authorPlayer.roundScore += 20;
-          authorPlayer.contactsCount += 1;
-        }
-        if (connectorPlayer) {
-          connectorPlayer.score += 20;
-          connectorPlayer.roundScore += 20;
-          connectorPlayer.contactsCount += 1;
-        }
-
-        const exactSecret = normalizePersian(authorWord) === normalizePersian(room.secretWord);
-        if (exactSecret) {
-          room.revealedLength = room.secretWord.length;
-        } else {
-          room.revealedLength = Math.min(room.revealedLength + 1, room.secretWord.length);
-        }
-
-        const allRevealed = exactSecret || room.revealedLength >= room.secretWord.length;
-        addHistory(
-          room,
-          'تله‌پاتی موفق',
-          `هر دو گفتند «${authorWord}» (+۲۰ امتیاز)! حروف فاش‌شده: «${room.secretWord.slice(0, room.revealedLength)}»`,
-          'success'
-        );
-
-        if (allRevealed) {
-          finalizeRound(
-            room,
-            'players',
-            `کلمه مخفی «${room.secretWord}» کشف شد! بازیکنان پیروز راند ${room.roundNumber} شدند.`,
-            [clue.authorId, clue.connectorId || '']
-          );
-          return;
-        }
-
-        room.currentClue = null;
-        room.phase = 'clue';
-        broadcastRoomState(room);
-      } else {
-        addHistory(
-          room,
-          'عدم تطابق',
-          `کلمات متفاوت بود (${clue.authorName}: «${authorWord}» | ${clue.connectorName}: «${connectorWord}»)`,
-          'fail'
-        );
-        room.currentClue = null;
-        room.phase = 'clue';
-        broadcastRoomState(room);
-      }
-    } else {
-      // Broadcast updated submittedPlayerIds so partner knows waiting status
-      broadcastRoomState(room);
-    }
+    performSubmitWord(room, me, word);
     return;
   }
 
-  // Next round (with automatic host rotation!)
+  // Next round (also allowed for any human player when current/next host is a bot!)
   if (msg.type === 'room:next_round') {
-    const canAdvance = isHost || (room.phase === 'ended' && room.lastRoundSummary?.nextHostId === me.id);
+    const currentHostObj = room.players.find((p) => p.id === room.hostId);
+    const nextHostObj = room.players.find((p) => p.id === room.lastRoundSummary?.nextHostId);
+    const canAdvance =
+      isHost ||
+      (room.phase === 'ended' &&
+        (room.lastRoundSummary?.nextHostId === me.id || currentHostObj?.isBot || nextHostObj?.isBot));
     if (!canAdvance) {
       return sendToPlayer(me, { type: 'error', message: 'فقط میزبان می‌تواند راند جدید را شروع کند.' });
     }
 
     clearRoomTimers(room);
+    const restartingCup = room.tournamentFinished;
+    if (restartingCup) {
+      room.roundNumber = 1;
+      room.tournamentFinished = false;
+      room.tournamentChampion = null;
+      room.tableCombo = 0;
+      for (const p of room.players) {
+        p.score = 0;
+        p.streak = 0;
+      }
+      addHistory(room, 'کاپ جدید', 'مینی‌مسابقه جدید آغاز شد و امتیازها صفر شدند!', 'system');
+    } else {
+      room.roundNumber += 1;
+    }
+
     const nextHost = pickNextHostId(room);
     if (nextHost && nextHost !== room.hostId) {
       room.hostId = nextHost;
@@ -1082,15 +1679,16 @@ function handleMessage(client: ClientSession, msg: Record<string, unknown>): voi
       addHistory(room, 'چرخش میزبان', `نوبت میزبانی به ${newHostName} رسید.`, 'system');
     }
 
-    room.roundNumber += 1;
     room.phase = 'setup';
     room.secretWord = '';
     room.revealedLength = 0;
     room.currentClue = null;
     room.countdownEndsAt = null;
     room.submitEndsAt = null;
+    room.countdownTotalMs = computeCountdownMs(room);
     room.winnerMessage = '';
     room.lastRoundSummary = null;
+    room.usedClueWords.clear();
     for (const p of room.players) {
       p.roundScore = 0;
       p.contactsCount = 0;
@@ -1100,6 +1698,7 @@ function handleMessage(client: ClientSession, msg: Record<string, unknown>): voi
     addHistory(room, 'راند جدید', `آماده‌سازی راند ${room.roundNumber}...`, 'system');
     broadcastRoomState(room);
     broadcastLobbyRooms();
+    scheduleBotActions(room);
     return;
   }
 
@@ -1134,7 +1733,6 @@ async function startServer() {
 
   const server = http.createServer(app);
 
-  // Attach WebSocket server on same port 3000 with low-latency config
   const wss = new WebSocketServer({
     server,
     path: '/ws',
@@ -1147,6 +1745,7 @@ async function startServer() {
       id: makeId(6),
       ws,
       roomCode: null,
+      isSpectator: false,
       subscribedLobby: false,
       isAlive: true,
     };
@@ -1195,7 +1794,28 @@ async function startServer() {
     }
   }, 25000);
 
-  wss.on('close', () => clearInterval(heartbeat));
+  // Idle room garbage collector (cleans abandoned/bot-only rooms every 5 min)
+  const roomGc = setInterval(() => {
+    const now = Date.now();
+    let pruned = false;
+    for (const [code, room] of rooms.entries()) {
+      const idleMs = now - room.lastActivityAt;
+      if (!hasAnyHumans(room) || idleMs > 45 * 60 * 1000) {
+        clearRoomTimers(room);
+        for (const p of room.players) {
+          if (p.disconnectTimer) clearTimeout(p.disconnectTimer);
+        }
+        rooms.delete(code);
+        pruned = true;
+      }
+    }
+    if (pruned) broadcastLobbyRooms();
+  }, 5 * 60 * 1000);
+
+  wss.on('close', () => {
+    clearInterval(heartbeat);
+    clearInterval(roomGc);
+  });
 
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
@@ -1208,7 +1828,6 @@ async function startServer() {
     const distDir = path.resolve(process.cwd(), 'dist');
     const indexHtml = path.join(distDir, 'index.html');
 
-    // Auto-build once if Render used legacy Build Command (`npm install` without `npm run build`)
     if (!fs.existsSync(indexHtml)) {
       console.log('dist/index.html not found in production mode — running Vite build automatically...');
       const { build } = await import('vite');

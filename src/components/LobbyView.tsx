@@ -1,20 +1,25 @@
 import React, { useState } from 'react';
 import {
   ArrowLeft,
+  Bot,
   Coffee,
   DoorOpen,
+  Eye,
   Globe,
   Lock,
   Plus,
   RotateCw,
   Timer,
+  Trophy,
   Users,
+  Zap,
 } from 'lucide-react';
 import {
   AVATARS,
   PLAYER_COLORS,
   WORD_CATEGORIES,
   type GameMode,
+  type GraphicsPreference,
   type PublicRoomSummary,
   type WordCategoryId,
 } from '../../shared/types';
@@ -31,20 +36,31 @@ interface LobbyViewProps {
   initialJoinCode: string;
   publicRooms: PublicRoomSummary[];
   userProfile: PublicPlayerProfile | null;
+  graphicsPreference: GraphicsPreference;
+  onToggleGraphics: () => void;
   onCreateRoom: (opts: {
     title: string;
     isPublic: boolean;
     mode: GameMode;
     category: WordCategoryId;
     autoRotateHost: boolean;
+    tournamentRounds: 0 | 3 | 5;
   }) => void;
+  onStartSoloPractice: (category: WordCategoryId) => void;
   onJoinRoom: (code: string) => void;
+  onSpectateRoom: (code: string) => void;
 }
 
 const MODE_OPTIONS: { id: GameMode; title: string; subtitle: string }[] = [
   { id: 'classic', title: 'کلاسیک', subtitle: '۵ ثانیه فرصت میزبان' },
-  { id: 'blitz', title: 'سرعتی بلیتز', subtitle: '۳ ثانیه + تایمر سرنخ' },
+  { id: 'blitz', title: 'سرعتی بلیتز', subtitle: '۳.۴ ثانیه + تایمر سرنخ' },
   { id: 'category', title: 'موضوعی', subtitle: 'پیشنهاد کلمه از دسته' },
+];
+
+const CUP_OPTIONS: { value: 0 | 3 | 5; label: string }[] = [
+  { value: 0, label: 'بازی آزاد' },
+  { value: 3, label: 'کاپ ۳ راندی' },
+  { value: 5, label: 'کاپ ۵ راندی' },
 ];
 
 export const LobbyView: React.FC<LobbyViewProps> = ({
@@ -58,14 +74,19 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
   initialJoinCode,
   publicRooms,
   userProfile,
+  graphicsPreference,
+  onToggleGraphics,
   onCreateRoom,
+  onStartSoloPractice,
   onJoinRoom,
+  onSpectateRoom,
 }) => {
   const [roomTitle, setRoomTitle] = useState('');
   const [isPublic, setIsPublic] = useState(true);
   const [mode, setMode] = useState<GameMode>('classic');
   const [category, setCategory] = useState<WordCategoryId>('general');
   const [autoRotateHost, setAutoRotateHost] = useState(true);
+  const [tournamentRounds, setTournamentRounds] = useState<0 | 3 | 5>(0);
   const [joinCode, setJoinCode] = useState(initialJoinCode);
 
   const handleCreate = (e: React.FormEvent) => {
@@ -77,6 +98,7 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
       mode,
       category,
       autoRotateHost,
+      tournamentRounds,
     });
   };
 
@@ -87,20 +109,53 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
     onJoinRoom(cleaned);
   };
 
+  const handleSpectateByCode = () => {
+    const cleaned = joinCode.trim().toUpperCase();
+    if (!connected || cleaned.length !== 4) return;
+    onSpectateRoom(cleaned);
+  };
+
   return (
     <div className="mx-auto max-w-6xl px-4 pb-16 pt-6">
-      {/* Hero Headline */}
+      {/* Hero Headline + Quick Turbo & Solo Practice Triggers */}
       <div className="mx-auto max-w-3xl text-center">
         <h1 className="font-display text-4xl tracking-tight text-[#F5EDE3] sm:text-5xl text-balance">
           دورهمی کافه شبانه کانتکت
         </h1>
         <p className="mt-2.5 text-sm leading-relaxed text-[#D6C7B5] sm:text-base">
-          پشت میز چوبی سه‌بعدی بنشینید، سرنخ‌های هوشمندانه بدهید و قبل از دیس‌کانکت میزبان، با دوستانتان تله‌پاتی کنید.
+          پشت میز چوبی سه‌بعدی بنشینید، با ربات‌های هوشمند تمرین کنید یا با دوستانتان در کاپ سرعتی تله‌پاتی بسازید.
         </p>
+        <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
+          <button
+            type="button"
+            disabled={!connected || !playerName.trim()}
+            onClick={() => onStartSoloPractice(category)}
+            className="flex items-center gap-2 rounded-xl bg-[#2EA87E] px-5 py-2.5 text-xs font-bold text-[#120E0C] transition-colors hover:bg-[#38C091] disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap"
+          >
+            <Bot className="h-4 w-4" />
+            <span>تمرین فوری تک‌نفره با ربات‌های کافه</span>
+          </button>
+          <button
+            type="button"
+            onClick={onToggleGraphics}
+            className={`flex items-center gap-1.5 rounded-xl border px-4 py-2.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+              graphicsPreference === 'turbo'
+                ? 'border-[#F0A94F] bg-[#332419] text-[#F0A94F]'
+                : 'border-[#D98A36]/25 bg-[#1B1410]/90 text-[#D6C7B5] hover:text-[#F5EDE3]'
+            }`}
+          >
+            <Zap className="h-3.5 w-3.5" />
+            <span>
+              {graphicsPreference === 'turbo'
+                ? 'گرافیک: حالت سریع فعال'
+                : 'گرافیک: هوشمند خودکار'}
+            </span>
+          </button>
+        </div>
       </div>
 
-      {/* Identity Strip (Name + Avatar + Color + Profile Summary) */}
-      <section className="mt-7 rounded-2xl border border-[#D98A36]/20 bg-[#1B1410]/92 p-5">
+      {/* Identity Strip */}
+      <section className="mt-6 rounded-2xl border border-[#D98A36]/20 bg-[#1B1410]/92 p-5">
         <div className="grid grid-cols-1 gap-5 lg:grid-cols-12 lg:items-center">
           <div className="lg:col-span-4">
             <label htmlFor="playerNameInput" className="block text-xs font-semibold text-[#D6C7B5]">
@@ -164,7 +219,7 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
         </div>
       </section>
 
-      {/* Main 2-Column Split: Create Room vs Public Rooms & Join Code */}
+      {/* Main 2-Column Split */}
       <div className="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-12 lg:items-stretch">
         {/* Create New Room */}
         <form
@@ -214,7 +269,7 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
             </div>
 
             {/* Game Mode Selector */}
-            <div className="mt-5">
+            <div className="mt-4">
               <span className="block text-xs font-semibold text-[#D6C7B5]">حالت بازی</span>
               <div className="mt-2 grid grid-cols-3 gap-2">
                 {MODE_OPTIONS.map((opt) => (
@@ -222,7 +277,7 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                     key={opt.id}
                     type="button"
                     onClick={() => setMode(opt.id)}
-                    className={`rounded-xl border px-3 py-2.5 text-right transition-colors ${
+                    className={`rounded-xl border px-3 py-2 text-right transition-colors ${
                       mode === opt.id
                         ? 'border-[#D98A36] bg-[#2D2016] text-[#F5EDE3]'
                         : 'border-[#F5EDE3]/10 bg-[#120E0C] text-[#D6C7B5] hover:border-[#D98A36]/35'
@@ -235,8 +290,35 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
               </div>
             </div>
 
+            {/* Mini-Tournament Cup Selector */}
+            <div className="mt-4">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-[#D6C7B5]">قالب رقابت (مینی‌مسابقه با تایمر پویا)</span>
+                {tournamentRounds > 0 && (
+                  <span className="text-[11px] text-[#F0A94F]">تایمر در هر راند سریع‌تر می‌شود</span>
+                )}
+              </div>
+              <div className="mt-2 grid grid-cols-3 gap-2">
+                {CUP_OPTIONS.map((cup) => (
+                  <button
+                    key={cup.value}
+                    type="button"
+                    onClick={() => setTournamentRounds(cup.value)}
+                    className={`flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-bold transition-colors whitespace-nowrap ${
+                      tournamentRounds === cup.value
+                        ? 'border-[#F0A94F] bg-[#2D2016] text-[#F0A94F]'
+                        : 'border-[#F5EDE3]/10 bg-[#120E0C] text-[#D6C7B5] hover:border-[#D98A36]/35'
+                    }`}
+                  >
+                    {cup.value > 0 && <Trophy className="h-3.5 w-3.5" />}
+                    <span>{cup.label}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
             {/* Category Selector */}
-            <div className="mt-5">
+            <div className="mt-4">
               <label htmlFor="categorySelect" className="block text-xs font-semibold text-[#D6C7B5]">
                 دسته‌بندی کلمات
               </label>
@@ -255,13 +337,13 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
             </div>
 
             {/* Auto Rotate Host toggle */}
-            <label className="mt-4 flex cursor-pointer items-center justify-between rounded-xl border border-[#F5EDE3]/8 bg-[#140F0D] px-4 py-3">
+            <label className="mt-4 flex cursor-pointer items-center justify-between rounded-xl border border-[#F5EDE3]/8 bg-[#140F0D] px-4 py-2.5">
               <div className="flex items-center gap-2.5">
                 <RotateCw className="h-4 w-4 text-[#D98A36]" />
                 <div>
                   <div className="text-xs font-bold text-[#F5EDE3]">چرخش خودکار میزبان</div>
                   <div className="text-[11px] text-[#A3917E]">
-                    در پایان هر راند، نوبت میزبانی به بازیکن بعدی می‌رسد
+                    در پایان هر راند نوبت میزبانی به بازیکن بعدی می‌رسد
                   </div>
                 </div>
               </div>
@@ -277,25 +359,25 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
           <button
             type="submit"
             disabled={!connected || !playerName.trim()}
-            className="mt-6 flex w-full items-center justify-center gap-2 rounded-xl bg-[#D98A36] px-5 py-3 text-sm font-bold text-[#120E0C] transition-colors hover:bg-[#F0A94F] disabled:cursor-not-allowed disabled:opacity-45"
+            className="mt-5 flex w-full items-center justify-center gap-2 rounded-xl bg-[#D98A36] px-5 py-3 text-sm font-bold text-[#120E0C] transition-colors hover:bg-[#F0A94F] disabled:cursor-not-allowed disabled:opacity-45"
           >
             <Plus className="h-4 w-4" />
-            <span>ساخت میز و شروع میزبانی</span>
+            <span>{tournamentRounds > 0 ? `ساخت کاپ ${tournamentRounds} راندی` : 'ساخت میز و شروع میزبانی'}</span>
           </button>
         </form>
 
         {/* Right Column: Join Private Code + Public Online Rooms */}
         <div className="flex flex-col gap-6 lg:col-span-6">
-          {/* Quick Private Code Join */}
+          {/* Quick Private Code Join / Spectate */}
           <form
             onSubmit={handleJoinByCode}
             className="rounded-2xl border border-[#D98A36]/20 bg-[#1B1410]/94 p-6"
           >
-            <h2 className="font-display text-2xl text-[#F5EDE3]">ورود سریع با کد اتاق</h2>
+            <h2 className="font-display text-2xl text-[#F5EDE3]">ورود یا تماشای زنده با کد</h2>
             <p className="mt-1 text-xs text-[#A3917E]">
-              کد ۴ حرفی میز دوستانتان را وارد کنید یا از لینک دعوت مستقیم وارد شوید.
+              کد ۴ حرفی میز دوستانتان را وارد کنید تا پشت میز بنشینید یا بازی را زنده تماشا کنید.
             </p>
-            <div className="mt-4 flex items-center gap-2.5">
+            <div className="mt-4 flex flex-wrap items-center gap-2">
               <input
                 type="text"
                 maxLength={4}
@@ -303,15 +385,24 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                 onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
                 placeholder="ABCD"
                 dir="ltr"
-                className="w-36 rounded-xl border border-[#D98A36]/25 bg-[#120E0C] px-4 py-2.5 text-center font-mono text-base font-bold tracking-[0.25em] text-[#F0A94F] placeholder-[#A3917E]/50 outline-none focus:border-[#D98A36]"
+                className="w-32 rounded-xl border border-[#D98A36]/25 bg-[#120E0C] px-3.5 py-2.5 text-center font-mono text-base font-bold tracking-[0.25em] text-[#F0A94F] placeholder-[#A3917E]/50 outline-none focus:border-[#D98A36]"
               />
               <button
                 type="submit"
                 disabled={!connected || !playerName.trim() || joinCode.trim().length !== 4}
-                className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-[#2EA87E] px-5 py-2.5 text-sm font-bold text-[#120E0C] transition-colors hover:bg-[#38C091] disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap"
+                className="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-[#2EA87E] px-4 py-2.5 text-sm font-bold text-[#120E0C] transition-colors hover:bg-[#38C091] disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap"
               >
                 <DoorOpen className="h-4 w-4" />
                 <span>ورود به میز</span>
+              </button>
+              <button
+                type="button"
+                disabled={!connected || joinCode.trim().length !== 4}
+                onClick={handleSpectateByCode}
+                className="flex items-center justify-center gap-1.5 rounded-xl border border-[#D98A36]/30 bg-[#261C16] px-4 py-2.5 text-xs font-bold text-[#F0A94F] transition-colors hover:bg-[#332419] disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap"
+              >
+                <Eye className="h-4 w-4" />
+                <span>تماشا</span>
               </button>
             </div>
           </form>
@@ -328,14 +419,14 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
               </span>
             </div>
 
-            <div className="mt-3 flex-1 space-y-2.5 overflow-y-auto max-h-[260px]">
+            <div className="mt-3 flex-1 space-y-2.5 overflow-y-auto max-h-[290px]">
               {publicRooms.length === 0 ? (
                 <div className="flex h-full flex-col items-center justify-center py-8 text-center">
                   <p className="text-sm font-semibold text-[#D6C7B5]">
                     در حال حاضر میز عمومی فعالی باز نیست
                   </p>
                   <p className="mt-1 text-xs text-[#A3917E]">
-                    از بخش سمت راست اولین میز عمومی کافه را بسازید تا دیگران ملحق شوند.
+                    می‌توانید میز جدید بسازید یا از دکمه سبز بالا تمرین تک‌نفره با ربات را شروع کنید.
                   </p>
                 </div>
               ) : (
@@ -351,9 +442,9 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                   return (
                     <div
                       key={room.code}
-                      className="flex items-center justify-between gap-3 rounded-xl border border-[#F5EDE3]/8 bg-[#140F0D] px-4 py-3 transition-colors hover:border-[#D98A36]/40"
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#F5EDE3]/8 bg-[#140F0D] px-4 py-3 transition-colors hover:border-[#D98A36]/40"
                     >
-                      <div className="min-w-0">
+                      <div className="min-w-0 flex-1">
                         <div className="truncate text-sm font-bold text-[#F5EDE3]">{room.title}</div>
                         <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-[#A3917E] tabular-nums">
                           <span>میزبان: {room.hostName}</span>
@@ -362,6 +453,12 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                             <Timer className="h-3 w-3" />
                             {modeName}
                           </span>
+                          {room.tournamentRounds > 0 && (
+                            <>
+                              <span>·</span>
+                              <span className="text-[#F0A94F]">کاپ {room.tournamentRounds} راندی</span>
+                            </>
+                          )}
                           <span>·</span>
                           <span>{catName}</span>
                           <span>·</span>
@@ -369,17 +466,35 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                             <Users className="h-3 w-3" />
                             {room.playerCount}/{room.maxPlayers}
                           </span>
+                          {room.spectatorCount > 0 && (
+                            <>
+                              <span>·</span>
+                              <span>{room.spectatorCount} تماشاگر</span>
+                            </>
+                          )}
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        disabled={!connected || !playerName.trim()}
-                        onClick={() => onJoinRoom(room.code)}
-                        className="flex items-center gap-1.5 rounded-lg bg-[#D98A36] px-3.5 py-2 text-xs font-bold text-[#120E0C] transition-colors hover:bg-[#F0A94F] disabled:opacity-45 whitespace-nowrap shrink-0"
-                      >
-                        <span>نشستن</span>
-                        <ArrowLeft className="h-3.5 w-3.5" />
-                      </button>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          disabled={!connected}
+                          onClick={() => onSpectateRoom(room.code)}
+                          title="تماشای زنده این میز"
+                          className="flex items-center gap-1 rounded-lg border border-[#D98A36]/25 bg-[#221914] px-2.5 py-2 text-xs font-semibold text-[#D6C7B5] transition-colors hover:border-[#D98A36] hover:text-[#F5EDE3] disabled:opacity-45 whitespace-nowrap"
+                        >
+                          <Eye className="h-3.5 w-3.5" />
+                          <span>تماشا</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!connected || !playerName.trim()}
+                          onClick={() => onJoinRoom(room.code)}
+                          className="flex items-center gap-1 rounded-lg bg-[#D98A36] px-3 py-2 text-xs font-bold text-[#120E0C] transition-colors hover:bg-[#F0A94F] disabled:opacity-45 whitespace-nowrap"
+                        >
+                          <span>نشستن</span>
+                          <ArrowLeft className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
                     </div>
                   );
                 })

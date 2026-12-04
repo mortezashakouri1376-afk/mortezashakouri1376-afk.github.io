@@ -4,8 +4,11 @@ import { LogIn, LogOut } from 'lucide-react';
 import {
   AVATARS,
   PLAYER_COLORS,
+  type ActiveGraphicsTier,
   type ChatMessage,
+  type ComboEvent,
   type GameMode,
+  type GraphicsPreference,
   type ReactionBurst,
   type RoundSummary,
   type WordCategoryId,
@@ -41,13 +44,20 @@ function getInitialJoinCode(): string {
   }
 }
 
+function loadGraphicsPref(): GraphicsPreference {
+  try {
+    return localStorage.getItem('contact_graphics_pref') === 'turbo' ? 'turbo' : 'auto';
+  } catch {
+    return 'auto';
+  }
+}
+
 export function App() {
   const [nav, setNav] = useState<LobbyNav>('lobby');
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [userProfile, setUserProfile] = useState<PublicPlayerProfile | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
 
-  // Player appearance state (works seamlessly for both Google & Guest players)
   const [playerName, setPlayerName] = useState<string>(() => {
     try {
       return localStorage.getItem('contact_name') || '';
@@ -62,21 +72,29 @@ export function App() {
     () => PLAYER_COLORS[Math.floor(Math.random() * PLAYER_COLORS.length)]
   );
   const [soundEnabled, setSoundEnabled] = useState<boolean>(soundEngine.isEnabled);
+  const [graphicsPreference, setGraphicsPreference] = useState<GraphicsPreference>(loadGraphicsPref);
+  const [activeGraphicsTier, setActiveGraphicsTier] = useState<ActiveGraphicsTier>(
+    graphicsPreference === 'turbo' ? 'turbo' : 'balanced'
+  );
 
   // Room & UI state
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const [recentReaction, setRecentReaction] = useState<ReactionBurst | null>(null);
+  const [recentCombo, setRecentCombo] = useState<ComboEvent | null>(null);
+  const [activeComboBanner, setActiveComboBanner] = useState<ComboEvent | null>(null);
+  const comboTimerRef = useRef<number | null>(null);
   const [suggestedWord, setSuggestedWord] = useState<string>('');
-  const [cameraPreset, setCameraPreset] = useState<CameraPreset>('overview');
+  const [cameraPreset, setCameraPreset] = useState<CameraPreset>('auto');
+  const [selectedPlayerId, setSelectedPlayerId] = useState<string | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<'chat' | 'log' | 'players'>('chat');
   const [unreadChatCount, setUnreadChatCount] = useState(0);
 
-  // Live synchronized timers
+  // Integer-only timers (prevents needless React re-renders every frame!)
   const [countdownSeconds, setCountdownSeconds] = useState(0);
-  const [countdownProgress, setCountdownProgress] = useState(0);
   const [clueRemainingSeconds, setClueRemainingSeconds] = useState<number | null>(null);
+  const [submitRemainingSeconds, setSubmitRemainingSeconds] = useState<number | null>(null);
 
   const initialJoinCode = useMemo(() => getInitialJoinCode(), []);
   const drawerOpenRef = useRef(drawerOpen);
@@ -92,10 +110,19 @@ export function App() {
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToastMsg(null), 3400);
+    toastTimerRef.current = window.setTimeout(() => {
+      setToastMsg(null);
+      toastTimerRef.current = null;
+    }, 3400);
   }, []);
 
-  // Keep playerName persisted locally for guest convenience
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      if (comboTimerRef.current) window.clearTimeout(comboTimerRef.current);
+    };
+  }, []);
+
   useEffect(() => {
     try {
       if (playerName.trim()) localStorage.setItem('contact_name', playerName.trim());
@@ -104,7 +131,6 @@ export function App() {
     }
   }, [playerName]);
 
-  // Firebase Auth listener
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (user) => {
       setFirebaseUser(user);
@@ -129,10 +155,10 @@ export function App() {
     return unsub;
   }, []);
 
-  // Voice signal relay bridge (populated once useVoiceChat initializes)
   const voiceSignalHandlerRef = useRef<(from: string, signal: unknown) => void>(() => {});
   const roomPlayersCountRef = useRef<number>(1);
   const playerIdRef = useRef<string | null>(null);
+  const isSpectatorRef = useRef<boolean>(false);
 
   const handleRoundSummary = useCallback(
     async (summary: RoundSummary) => {
@@ -141,7 +167,9 @@ export function App() {
       const profile = userProfileRef.current;
       const myPid = playerIdRef.current;
 
-      if (!user || !profile || !myPid || savedRoundsRef.current.has(summary.roundId)) return;
+      if (!user || !profile || !myPid || isSpectatorRef.current || savedRoundsRef.current.has(summary.roundId)) {
+        return;
+      }
       savedRoundsRef.current.add(summary.roundId);
 
       try {
@@ -164,6 +192,23 @@ export function App() {
     [showToast]
   );
 
+  const handleComboEvent = useCallback((event: ComboEvent) => {
+    setRecentCombo(event);
+    setActiveComboBanner(event);
+    if (event.kind === 'disconnect') {
+      soundEngine.disconnect();
+    } else if (event.kind === 'champion') {
+      soundEngine.champion();
+    } else {
+      soundEngine.combo(event.multiplier);
+    }
+    if (comboTimerRef.current) window.clearTimeout(comboTimerRef.current);
+    comboTimerRef.current = window.setTimeout(() => {
+      setActiveComboBanner(null);
+      comboTimerRef.current = null;
+    }, 3600);
+  }, []);
+
   const handleIncomingChat = useCallback((msg: ChatMessage) => {
     if (!drawerOpenRef.current && msg.playerId !== playerIdRef.current) {
       setUnreadChatCount((c) => c + 1);
@@ -179,6 +224,7 @@ export function App() {
       soundEngine.reaction();
       setRecentReaction(burst);
     },
+    onComboEvent: handleComboEvent,
     onVoiceSignal: (from, signal) => {
       voiceSignalHandlerRef.current(from, signal);
     },
@@ -193,6 +239,7 @@ export function App() {
   });
 
   playerIdRef.current = socket.playerId;
+  isSpectatorRef.current = socket.isSpectator;
   roomPlayersCountRef.current = socket.roomState?.players.length || 1;
 
   const voice = useVoiceChat(
@@ -214,6 +261,7 @@ export function App() {
       prevPhaseRef.current = null;
       prevRevealedRef.current = 0;
       prevClueRef.current = null;
+      setSelectedPlayerId(null);
       return;
     }
 
@@ -235,47 +283,73 @@ export function App() {
     prevClueRef.current = clueSig;
   }, [socket.roomState]);
 
-  // Synchronized countdown & blitz clue timer
+  // Zero-idle-churn synchronized timers (runs ONLY when an active deadline exists!)
   const lastTickSecRef = useRef<number>(-1);
+  const countdownEndsAt = socket.roomState?.phase === 'countdown' ? socket.roomState.countdownEndsAt : null;
+  const clueExpiresAt = socket.roomState?.phase === 'clue' ? socket.roomState.currentClue?.clueExpiresAt || null : null;
+  const submitEndsAt = socket.roomState?.phase === 'submit' ? socket.roomState.submitEndsAt : null;
+
   useEffect(() => {
-    const rs = socket.roomState;
-    if (!rs) {
+    if (!countdownEndsAt && !clueExpiresAt && !submitEndsAt) {
+      lastTickSecRef.current = -1;
       setCountdownSeconds(0);
-      setCountdownProgress(0);
       setClueRemainingSeconds(null);
+      setSubmitRemainingSeconds(null);
       return;
     }
 
     const updateClocks = () => {
       const syncedNow = Date.now() + socket.clockOffsetMs;
 
-      if (rs.phase === 'countdown' && rs.countdownEndsAt) {
-        const remMs = Math.max(0, rs.countdownEndsAt - syncedNow);
-        const sec = Math.ceil(remMs / 1000);
-        setCountdownSeconds(sec);
-        setCountdownProgress(Math.min(1, remMs / Math.max(1000, rs.countdownTotalMs)));
+      if (countdownEndsAt) {
+        const sec = Math.max(0, Math.ceil((countdownEndsAt - syncedNow) / 1000));
+        setCountdownSeconds((prev) => (prev === sec ? prev : sec));
         if (sec > 0 && sec !== lastTickSecRef.current) {
           lastTickSecRef.current = sec;
           soundEngine.tick();
         }
       } else {
         lastTickSecRef.current = -1;
-        setCountdownSeconds(0);
-        setCountdownProgress(0);
+        setCountdownSeconds((prev) => (prev === 0 ? prev : 0));
       }
 
-      if (rs.phase === 'clue' && rs.currentClue?.clueExpiresAt) {
-        const rem = Math.max(0, Math.ceil((rs.currentClue.clueExpiresAt - syncedNow) / 1000));
-        setClueRemainingSeconds(rem);
+      if (clueExpiresAt) {
+        const rem = Math.max(0, Math.ceil((clueExpiresAt - syncedNow) / 1000));
+        setClueRemainingSeconds((prev) => (prev === rem ? prev : rem));
       } else {
-        setClueRemainingSeconds(null);
+        setClueRemainingSeconds((prev) => (prev === null ? prev : null));
+      }
+
+      if (submitEndsAt) {
+        const rem = Math.max(0, Math.ceil((submitEndsAt - syncedNow) / 1000));
+        setSubmitRemainingSeconds((prev) => (prev === rem ? prev : rem));
+      } else {
+        setSubmitRemainingSeconds((prev) => (prev === null ? prev : null));
       }
     };
 
     updateClocks();
-    const id = window.setInterval(updateClocks, 120);
+    const id = window.setInterval(updateClocks, 200);
     return () => window.clearInterval(id);
-  }, [socket.roomState, socket.clockOffsetMs]);
+  }, [countdownEndsAt, clueExpiresAt, submitEndsAt, socket.clockOffsetMs]);
+
+  const handleToggleGraphics = useCallback(() => {
+    soundEngine.click();
+    setGraphicsPreference((prev) => {
+      const next: GraphicsPreference = prev === 'auto' ? 'turbo' : 'auto';
+      try {
+        localStorage.setItem('contact_graphics_pref', next);
+      } catch {
+        // ignore
+      }
+      showToast(
+        next === 'turbo'
+          ? 'حالت سریع فعال شد (سایه و ذرات سبک برای ۶۰ فریم پایدار).'
+          : 'تنظیم هوشمند خودکار کیفیت گرافیکی فعال شد.'
+      );
+      return next;
+    });
+  }, [showToast]);
 
   const handleSignInGoogle = async () => {
     setAuthBusy(true);
@@ -316,6 +390,7 @@ export function App() {
     mode: GameMode;
     category: WordCategoryId;
     autoRotateHost: boolean;
+    tournamentRounds: 0 | 3 | 5;
   }) => {
     soundEngine.init();
     soundEngine.click();
@@ -328,6 +403,21 @@ export function App() {
       uid: firebaseUser?.uid || null,
       photoURL: firebaseUser?.photoURL || '',
       ...opts,
+    });
+  };
+
+  const handleStartSoloPractice = (category: WordCategoryId) => {
+    soundEngine.init();
+    soundEngine.click();
+    syncAppearanceIfSignedIn();
+    socket.send({
+      type: 'room:create_solo',
+      name: playerName.trim(),
+      avatar,
+      color,
+      category,
+      uid: firebaseUser?.uid || null,
+      photoURL: firebaseUser?.photoURL || '',
     });
   };
 
@@ -346,13 +436,35 @@ export function App() {
     });
   };
 
+  const handleSpectateRoom = (code: string) => {
+    soundEngine.init();
+    soundEngine.click();
+    socket.send({
+      type: 'room:spectate',
+      roomCode: code,
+      name: playerName.trim() || 'تماشاگر',
+      avatar,
+      color,
+    });
+  };
+
+  const handleTakeSeat = () => {
+    soundEngine.click();
+    socket.send({
+      type: 'room:take_seat',
+      uid: firebaseUser?.uid || null,
+      photoURL: firebaseUser?.photoURL || '',
+    });
+  };
+
   const handleLeaveRoom = () => {
     voice.leaveVoice();
     socket.leaveRoom();
     setDrawerOpen(false);
+    setSelectedPlayerId(null);
     setUnreadChatCount(0);
     setSuggestedWord('');
-    // Clear ?room= query param cleanly
+    setActiveComboBanner(null);
     if (window.location.search.includes('room=')) {
       window.history.replaceState({}, '', window.location.pathname);
     }
@@ -384,26 +496,39 @@ export function App() {
 
   return (
     <div className="relative min-h-screen w-full text-[#F5EDE3]">
-      {/* Persistent Three.js Cozy Late-Night Café Arena */}
+      {/* Persistent Adaptive Three.js Late-Night Café Arena */}
       <CafeArena3D
         players={socket.roomState?.players || []}
         hostId={socket.roomState?.hostId || null}
-        myPlayerId={socket.playerId}
+        myPlayerId={socket.isSpectator ? null : socket.playerId}
         phase={socket.roomState?.phase || 'setup'}
         clueAuthorId={socket.roomState?.currentClue?.playerId || null}
         connectedPlayerId={socket.roomState?.connectedPlayerId || null}
-        countdownProgress={countdownProgress}
-        speakingLevels={voice.speakingLevels}
+        countdownEndsAt={countdownEndsAt}
+        countdownTotalMs={socket.roomState?.countdownTotalMs || 5000}
+        clockOffsetMs={socket.clockOffsetMs}
+        speakingLevelsRef={voice.speakingLevelsRef}
         recentReaction={recentReaction}
+        recentCombo={recentCombo}
         cameraPreset={cameraPreset}
+        selectedPlayerId={selectedPlayerId}
+        graphicsPreference={graphicsPreference}
+        onActiveTierChange={setActiveGraphicsTier}
+        onSelectPlayer={(pid) => {
+          soundEngine.click();
+          setSelectedPlayerId(pid);
+        }}
+        onLanternClick={() => {
+          soundEngine.clue();
+          setCameraPreset('auto');
+        }}
         isLobbyPreview={!inRoom}
       />
 
-      {/* Lobby Mode: Clean 3-Zone Top Bar + Views */}
+      {/* Lobby Mode */}
       {!inRoom && (
         <div className="relative z-10 min-h-screen bg-gradient-to-b from-[#120E0C]/80 via-[#120E0C]/55 to-[#120E0C]/88">
           <header className="mx-auto flex max-w-6xl items-center justify-between gap-8 border-b border-[#D98A36]/15 px-4 py-4">
-            {/* Zone 1: Single text brand wordmark */}
             <button
               type="button"
               onClick={() => setNav('lobby')}
@@ -412,7 +537,6 @@ export function App() {
               کانتکت
             </button>
 
-            {/* Zone 2: 4 clean single-line text nav links */}
             <nav className="flex items-center gap-5 sm:gap-7 text-sm font-semibold">
               {(
                 [
@@ -437,7 +561,6 @@ export function App() {
               ))}
             </nav>
 
-            {/* Zone 3: Single Primary Auth Action */}
             <div className="shrink-0">
               {firebaseUser ? (
                 <button
@@ -485,8 +608,12 @@ export function App() {
                 initialJoinCode={initialJoinCode}
                 publicRooms={socket.publicRooms}
                 userProfile={userProfile}
+                graphicsPreference={graphicsPreference}
+                onToggleGraphics={handleToggleGraphics}
                 onCreateRoom={handleCreateRoom}
+                onStartSoloPractice={handleStartSoloPractice}
                 onJoinRoom={handleJoinRoom}
+                onSpectateRoom={handleSpectateRoom}
               />
             )}
             {(nav === 'leaderboard' || nav === 'history') && (
@@ -507,19 +634,24 @@ export function App() {
         </div>
       )}
 
-      {/* Active Game Room HUD + Slide-over Advanced Chat & Voice Drawer */}
+      {/* Active Game Room HUD + Drawer */}
       {inRoom && socket.roomState && socket.playerId && (
         <>
           <GameRoomView
             roomState={socket.roomState}
             playerId={socket.playerId}
+            isSpectator={socket.isSpectator}
             pingMs={socket.pingMs}
             connectionStatus={socket.status}
             connectionQuality={socket.connectionQuality}
             countdownSeconds={countdownSeconds}
             clueRemainingSeconds={clueRemainingSeconds}
+            submitRemainingSeconds={submitRemainingSeconds}
             soundEnabled={soundEnabled}
             onToggleSound={handleToggleSound}
+            graphicsPreference={graphicsPreference}
+            activeGraphicsTier={activeGraphicsTier}
+            onToggleGraphics={handleToggleGraphics}
             inVoice={voice.inVoice}
             muted={voice.muted}
             voiceConnecting={voice.connecting}
@@ -530,10 +662,16 @@ export function App() {
             onOpenDrawer={handleOpenDrawer}
             cameraPreset={cameraPreset}
             onChangeCameraPreset={setCameraPreset}
+            selectedPlayerId={selectedPlayerId}
+            onClearSelectedPlayer={() => setSelectedPlayerId(null)}
+            activeComboBanner={activeComboBanner}
             suggestedWord={suggestedWord}
             onRequestWordSuggestion={() => socket.send({ type: 'room:suggest_word' })}
             onSetSecret={(word) => socket.send({ type: 'room:set_secret', secret: word })}
             onStartRound={() => socket.send({ type: 'room:start' })}
+            onAddBot={() => socket.send({ type: 'room:add_bot' })}
+            onRemoveBot={() => socket.send({ type: 'room:remove_bot' })}
+            onTakeSeat={handleTakeSeat}
             onPostClue={(clue, word) => socket.send({ type: 'room:post_clue', clue, word })}
             onConnectClue={() => socket.send({ type: 'room:connect' })}
             onDisconnectGuess={(guess) => socket.send({ type: 'room:disconnect_guess', guess })}
@@ -543,7 +681,9 @@ export function App() {
               socket.send({ type: 'room:next_round' });
             }}
             onEndGame={() => socket.send({ type: 'room:end_game' })}
-            onSendReaction={(emoji) => socket.send({ type: 'reaction:send', emoji })}
+            onSendReaction={(emoji, targetPlayerId) =>
+              socket.send({ type: 'reaction:send', emoji, targetPlayerId })
+            }
             onCopyInviteLink={() => void handleCopyInviteLink()}
             onLeaveRoom={handleLeaveRoom}
           />
@@ -555,6 +695,7 @@ export function App() {
             chatLog={socket.chatLog}
             history={socket.roomState.history}
             players={socket.roomState.players}
+            spectators={socket.roomState.spectators}
             hostId={socket.roomState.hostId}
             myPlayerId={socket.playerId}
             typingUsers={socket.typingUsers}

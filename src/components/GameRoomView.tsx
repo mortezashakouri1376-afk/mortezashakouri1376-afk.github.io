@@ -1,11 +1,15 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Bot,
   Camera,
   ChevronDown,
   ChevronUp,
   Copy,
   Crown,
   Dices,
+  Eye,
+  Flame,
+  Gauge,
   LogOut,
   MessageSquare,
   Mic,
@@ -14,14 +18,21 @@ import {
   RotateCw,
   ShieldAlert,
   Sparkles,
+  Trophy,
+  UserMinus,
+  UserPlus,
   Users,
   Volume2,
   VolumeX,
+  X,
   Zap,
 } from 'lucide-react';
 import {
   REACTION_EMOJIS,
   WORD_CATEGORIES,
+  type ActiveGraphicsTier,
+  type ComboEvent,
+  type GraphicsPreference,
   type RoomState,
 } from '../../shared/types';
 import type { CameraPreset } from './CafeArena3D';
@@ -30,13 +41,18 @@ import type { ConnectionQuality, ConnectionStatus } from '../lib/socket';
 interface GameRoomViewProps {
   roomState: RoomState;
   playerId: string;
+  isSpectator: boolean;
   pingMs: number | null;
   connectionStatus: ConnectionStatus;
   connectionQuality: ConnectionQuality;
   countdownSeconds: number;
   clueRemainingSeconds: number | null;
+  submitRemainingSeconds: number | null;
   soundEnabled: boolean;
   onToggleSound: () => void;
+  graphicsPreference: GraphicsPreference;
+  activeGraphicsTier: ActiveGraphicsTier;
+  onToggleGraphics: () => void;
   inVoice: boolean;
   muted: boolean;
   voiceConnecting: boolean;
@@ -47,17 +63,23 @@ interface GameRoomViewProps {
   onOpenDrawer: (tab: 'chat' | 'players' | 'log') => void;
   cameraPreset: CameraPreset;
   onChangeCameraPreset: (preset: CameraPreset) => void;
+  selectedPlayerId: string | null;
+  onClearSelectedPlayer: () => void;
+  activeComboBanner: ComboEvent | null;
   suggestedWord: string;
   onRequestWordSuggestion: () => void;
   onSetSecret: (word: string) => void;
   onStartRound: () => void;
+  onAddBot: () => void;
+  onRemoveBot: () => void;
+  onTakeSeat: () => void;
   onPostClue: (clue: string, word: string) => void;
   onConnectClue: () => void;
   onDisconnectGuess: (guess: string) => void;
   onSubmitWord: (word: string) => void;
   onNextRound: () => void;
   onEndGame: () => void;
-  onSendReaction: (emoji: string) => void;
+  onSendReaction: (emoji: string, targetPlayerId?: string) => void;
   onCopyInviteLink: () => void;
   onLeaveRoom: () => void;
 }
@@ -65,13 +87,18 @@ interface GameRoomViewProps {
 export const GameRoomView: React.FC<GameRoomViewProps> = ({
   roomState,
   playerId,
+  isSpectator,
   pingMs,
   connectionStatus,
   connectionQuality,
   countdownSeconds,
   clueRemainingSeconds,
+  submitRemainingSeconds,
   soundEnabled,
   onToggleSound,
+  graphicsPreference,
+  activeGraphicsTier,
+  onToggleGraphics,
   inVoice,
   muted,
   voiceConnecting,
@@ -82,10 +109,16 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
   onOpenDrawer,
   cameraPreset,
   onChangeCameraPreset,
+  selectedPlayerId,
+  onClearSelectedPlayer,
+  activeComboBanner,
   suggestedWord,
   onRequestWordSuggestion,
   onSetSecret,
   onStartRound,
+  onAddBot,
+  onRemoveBot,
+  onTakeSeat,
   onPostClue,
   onConnectClue,
   onDisconnectGuess,
@@ -109,7 +142,23 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
     }
   }, [suggestedWord]);
 
-  // Keyboard shortcut: M for quick mute when not typing in an input
+  // Bug fix: clear stale inputs automatically when phase or round changes
+  useEffect(() => {
+    if (roomState.phase === 'setup') {
+      setSecretInput('');
+      setClueWord('');
+      setClueText('');
+      setDisconnectInput('');
+      setFinalWordInput('');
+    } else if (roomState.phase === 'clue' && !roomState.currentClue) {
+      setDisconnectInput('');
+      setFinalWordInput('');
+    } else if (roomState.phase === 'submit') {
+      setFinalWordInput('');
+    }
+  }, [roomState.phase, roomState.roundNumber, roomState.currentClue]);
+
+  // Keyboard shortcuts: M for mute, H for cinema mode toggle
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
@@ -124,15 +173,26 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [inVoice, onToggleMute]);
 
-  const isHost = roomState.hostId === playerId;
+  const isHost = !isSpectator && roomState.hostId === playerId;
   const hostPlayer = roomState.players.find((p) => p.id === roomState.hostId);
   const clue = roomState.currentClue;
-  const isClueAuthor = clue?.playerId === playerId;
-  const isConnector = roomState.connectedPlayerId === playerId;
-  const hasSubmittedFinal = roomState.submittedPlayerIds.includes(playerId);
-  const canSubmitFinal = roomState.phase === 'submit' && (isClueAuthor || isConnector);
+  const isClueAuthor = !isSpectator && clue?.playerId === playerId;
+  const isConnector = !isSpectator && roomState.connectedPlayerId === playerId;
+  const hasSubmittedFinal = !isSpectator && roomState.submittedPlayerIds.includes(playerId);
+  const canSubmitFinal = !isSpectator && roomState.phase === 'submit' && (isClueAuthor || isConnector);
+  const botsCount = roomState.players.filter((p) => p.isBot).length;
+  const nextHostObj = roomState.players.find((p) => p.id === roomState.lastRoundSummary?.nextHostId);
   const canStartNextRound =
-    isHost || (roomState.phase === 'ended' && roomState.lastRoundSummary?.nextHostId === playerId);
+    !isSpectator &&
+    (isHost ||
+      (roomState.phase === 'ended' &&
+        (roomState.lastRoundSummary?.nextHostId === playerId ||
+          Boolean(hostPlayer?.isBot) ||
+          Boolean(nextHostObj?.isBot))));
+
+  const selectedPlayer = selectedPlayerId
+    ? roomState.players.find((p) => p.id === selectedPlayerId) || null
+    : null;
 
   const categoryLabel =
     WORD_CATEGORIES.find((c) => c.id === roomState.settings.category)?.label || 'عمومی';
@@ -145,25 +205,34 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
 
   const qualityLabel =
     connectionStatus !== 'connected'
-      ? 'در حال اتصال مجدد'
+      ? 'اتصال مجدد'
       : connectionQuality === 'excellent'
         ? 'عالی'
         : connectionQuality === 'good'
           ? 'خوب'
           : 'ضعیف';
 
+  const tierText =
+    graphicsPreference === 'turbo'
+      ? 'سریع'
+      : activeGraphicsTier === 'turbo'
+        ? 'خودکار (سریع)'
+        : activeGraphicsTier === 'balanced'
+          ? 'خودکار (بهینه)'
+          : 'خودکار (عالی)';
+
   return (
     <div className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between p-3 sm:p-4">
-      {/* Top Compact HUD Bar (Zero occlusion of central 3D café table) */}
-      <div className="flex flex-col items-center gap-2.5">
-        <header className="pointer-events-auto flex w-full max-w-6xl flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#D98A36]/20 bg-[#18120E]/92 px-4 py-2.5">
+      {/* Top Compact HUD Bar */}
+      <div className="flex flex-col items-center gap-2">
+        <header className="pointer-events-auto flex w-full max-w-6xl flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#D98A36]/20 bg-[#18120E]/92 px-3.5 py-2">
           {/* Room Identity */}
-          <div className="flex items-center gap-3 min-w-0">
+          <div className="flex items-center gap-2.5 min-w-0">
             <span className="font-display text-xl text-[#F0A94F] whitespace-nowrap shrink-0">
               کانتکت
             </span>
             <div className="hidden items-center gap-2 text-xs text-[#D6C7B5] md:flex whitespace-nowrap">
-              <span className="font-semibold text-[#F5EDE3] truncate max-w-[140px]">
+              <span className="font-semibold text-[#F5EDE3] truncate max-w-[130px]">
                 {roomState.settings.title}
               </span>
               <span className="text-[#A3917E]">·</span>
@@ -171,7 +240,20 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
               <span className="text-[#A3917E]">·</span>
               <span>{categoryLabel}</span>
               <span className="text-[#A3917E]">·</span>
-              <span className="tabular-nums">راند {roomState.roundNumber}</span>
+              <span className="tabular-nums text-[#F0A94F]">
+                {roomState.settings.tournamentRounds > 0
+                  ? `کاپ ${roomState.roundNumber}/${roomState.settings.tournamentRounds}`
+                  : `راند ${roomState.roundNumber}`}
+              </span>
+              {roomState.tableCombo >= 2 && (
+                <>
+                  <span className="text-[#A3917E]">·</span>
+                  <span className="inline-flex items-center gap-1 font-bold text-[#2EA87E] tabular-nums">
+                    <Flame className="h-3.5 w-3.5 text-[#F0A94F]" />
+                    کمبو ×{roomState.tableCombo >= 3 ? '2' : '1.5'}
+                  </span>
+                </>
+              )}
             </div>
             <button
               type="button"
@@ -184,63 +266,63 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
             </button>
           </div>
 
-          {/* Real RTT Ping + Voice + Sound + Leave */}
+          {/* Ping + Voice + Sound + Players + Chat + Leave */}
           <div className="flex items-center gap-1.5 shrink-0">
-            <span className="hidden sm:inline-block px-2 text-xs text-[#A3917E] tabular-nums whitespace-nowrap">
+            <span className="hidden lg:inline-block px-1.5 text-xs text-[#A3917E] tabular-nums whitespace-nowrap">
               {pingMs !== null ? `${pingMs} ms · ${qualityLabel}` : qualityLabel}
             </span>
 
-            {/* Voice Join / Quick Mute with live mini-wave */}
-            {!inVoice ? (
-              <button
-                type="button"
-                disabled={voiceConnecting}
-                onClick={onJoinLeaveVoice}
-                className="flex items-center gap-1.5 rounded-lg border border-[#D98A36]/25 bg-[#261C16] px-3 py-1.5 text-xs font-semibold text-[#F5EDE3] transition-colors hover:border-[#2EA87E] whitespace-nowrap shrink-0"
-              >
-                <Mic className="h-3.5 w-3.5 text-[#2EA87E]" />
-                <span>{voiceConnecting ? 'اتصال...' : 'صوت'}</span>
-              </button>
-            ) : (
-              <div className="flex items-center gap-1 rounded-lg border border-[#2EA87E]/40 bg-[#182820] p-1">
+            {!isSpectator &&
+              (!inVoice ? (
                 <button
                   type="button"
-                  onClick={onToggleMute}
-                  title="میوت سریع (کلید M)"
-                  className="flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-semibold text-[#F5EDE3] hover:bg-[#233A2E] whitespace-nowrap"
-                >
-                  {muted ? (
-                    <MicOff className="h-3.5 w-3.5 text-[#D9534F]" />
-                  ) : (
-                    <Mic className="h-3.5 w-3.5 text-[#2EA87E]" />
-                  )}
-                  {!muted && (
-                    <span className="flex h-3.5 items-end gap-0.5">
-                      {[0.5, 1, 0.7].map((m, i) => (
-                        <span
-                          key={i}
-                          className="w-0.5 rounded-full bg-[#2EA87E]"
-                          style={{
-                            height: '12px',
-                            transformOrigin: 'bottom',
-                            transform: `scaleY(${Math.max(0.2, Math.min(1, mySpeakingLevel * m * 1.6))})`,
-                          }}
-                        />
-                      ))}
-                    </span>
-                  )}
-                  <span>{muted ? 'میوت' : 'زنده'}</span>
-                </button>
-                <button
-                  type="button"
+                  disabled={voiceConnecting}
                   onClick={onJoinLeaveVoice}
-                  title="خروج از گفتگوی صوتی"
-                  className="flex h-7 w-7 items-center justify-center rounded-md text-[#D9534F] hover:bg-[#D9534F]/15"
+                  className="flex items-center gap-1.5 rounded-lg border border-[#D98A36]/25 bg-[#261C16] px-2.5 py-1.5 text-xs font-semibold text-[#F5EDE3] transition-colors hover:border-[#2EA87E] whitespace-nowrap shrink-0"
                 >
-                  <PhoneOff className="h-3.5 w-3.5" />
+                  <Mic className="h-3.5 w-3.5 text-[#2EA87E]" />
+                  <span>{voiceConnecting ? 'اتصال...' : 'صوت'}</span>
                 </button>
-              </div>
-            )}
+              ) : (
+                <div className="flex items-center gap-1 rounded-lg border border-[#2EA87E]/40 bg-[#182820] p-1">
+                  <button
+                    type="button"
+                    onClick={onToggleMute}
+                    title="میوت سریع (کلید M)"
+                    className="flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-semibold text-[#F5EDE3] hover:bg-[#233A2E] whitespace-nowrap"
+                  >
+                    {muted ? (
+                      <MicOff className="h-3.5 w-3.5 text-[#D9534F]" />
+                    ) : (
+                      <Mic className="h-3.5 w-3.5 text-[#2EA87E]" />
+                    )}
+                    {!muted && (
+                      <span className="flex h-3.5 items-end gap-0.5">
+                        {[0.5, 1, 0.7].map((m, i) => (
+                          <span
+                            key={i}
+                            className="w-0.5 rounded-full bg-[#2EA87E]"
+                            style={{
+                              height: '12px',
+                              transformOrigin: 'bottom',
+                              transform: `scaleY(${Math.max(0.2, Math.min(1, mySpeakingLevel * m * 1.6))})`,
+                            }}
+                          />
+                        ))}
+                      </span>
+                    )}
+                    <span>{muted ? 'میوت' : 'زنده'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onJoinLeaveVoice}
+                    title="خروج از گفتگوی صوتی"
+                    className="flex h-7 w-7 items-center justify-center rounded-md text-[#D9534F] hover:bg-[#D9534F]/15"
+                  >
+                    <PhoneOff className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ))}
 
             <button
               type="button"
@@ -259,6 +341,9 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
             >
               <Users className="h-3.5 w-3.5" />
               <span>{roomState.players.length}</span>
+              {roomState.spectators.length > 0 && (
+                <span className="text-[10px] text-[#A3917E]">+{roomState.spectators.length}</span>
+              )}
             </button>
 
             <button
@@ -286,10 +371,31 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
           </div>
         </header>
 
-        {/* Compact Top-Center Word Tiles + Active Clue Banner (Leaves 3D Table Center Unobstructed) */}
+        {/* Celebratory Combo / Speed / Disconnect / Champion Event Strip */}
+        {activeComboBanner && (
+          <div
+            role="status"
+            className={`pointer-events-none flex items-center gap-2.5 rounded-xl border px-4 py-2 text-xs font-bold shadow-xl transition-all duration-200 ${
+              activeComboBanner.kind === 'champion'
+                ? 'border-[#F4C553] bg-[#2D2212]/95 text-[#F4C553]'
+                : activeComboBanner.kind === 'disconnect'
+                  ? 'border-[#E06D53] bg-[#2C1614]/95 text-[#F5B7B5]'
+                  : 'border-[#2EA87E] bg-[#142920]/95 text-[#7AE8BE]'
+            }`}
+          >
+            {activeComboBanner.kind === 'champion' ? (
+              <Trophy className="h-4 w-4 shrink-0" />
+            ) : (
+              <Flame className="h-4 w-4 shrink-0 text-[#F0A94F]" />
+            )}
+            <span>{activeComboBanner.title}</span>
+            <span className="font-normal text-[#F5EDE3]">{activeComboBanner.subtitle}</span>
+          </div>
+        )}
+
+        {/* Compact Top-Center Word Tiles + Active Clue Banner */}
         {roomState.phase !== 'setup' && (
-          <div className="pointer-events-auto flex flex-col items-center gap-2 rounded-2xl border border-[#D98A36]/25 bg-[#18120E]/90 px-5 py-3 text-center max-w-2xl">
-            {/* Revealed Letter Boxes */}
+          <div className="pointer-events-auto flex flex-col items-center gap-2 rounded-2xl border border-[#D98A36]/25 bg-[#18120E]/92 px-5 py-2.5 text-center max-w-2xl">
             <div className="flex flex-wrap items-center justify-center gap-1.5" dir="rtl">
               {Array.from({ length: Math.max(roomState.wordLength, roomState.revealedPrefix.length) }).map(
                 (_, idx) => {
@@ -299,7 +405,7 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
                   return (
                     <div
                       key={idx}
-                      className={`flex h-10 w-9 items-center justify-center rounded-lg border text-lg font-extrabold ${
+                      className={`flex h-9 w-8 sm:h-10 sm:w-9 items-center justify-center rounded-lg border text-base sm:text-lg font-extrabold ${
                         isRevealed
                           ? 'border-[#D98A36] bg-[#2D2016] text-[#F5EDE3]'
                           : 'border-dashed border-[#A3917E]/30 bg-[#120E0C]/70 text-transparent'
@@ -312,12 +418,9 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
               )}
             </div>
 
-            {/* Active Clue or Countdown Display */}
             {clue && (
-              <div className="flex flex-wrap items-center justify-center gap-2 text-sm">
-                <span className="text-xs font-semibold text-[#D98A36]">
-                  سرنخ {clue.playerName}:
-                </span>
+              <div className="flex flex-wrap items-center justify-center gap-2 text-xs sm:text-sm">
+                <span className="font-semibold text-[#D98A36]">سرنخ {clue.playerName}:</span>
                 <span className="font-bold text-[#F5EDE3]">«{clue.clueText}»</span>
                 {clueRemainingSeconds !== null && roomState.phase === 'clue' && (
                   <span className="text-xs text-[#E06D53] tabular-nums">
@@ -328,22 +431,74 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
             )}
 
             {roomState.phase === 'countdown' && (
-              <div className="flex items-center gap-2 text-sm font-bold text-[#F29A97] tabular-nums">
+              <div className="flex items-center gap-2 text-xs sm:text-sm font-bold text-[#F29A97] tabular-nums">
                 <Zap className="h-4 w-4 text-[#F0A94F]" />
                 <span>شمارش معکوس کانتکت: {countdownSeconds} ثانیه تا ثبت نهایی!</span>
               </div>
             )}
 
+            {roomState.phase === 'submit' && submitRemainingSeconds !== null && (
+              <div className="text-xs font-semibold text-[#2EA87E] tabular-nums">
+                مهلت ثبت همزمان تله‌پاتی: {submitRemainingSeconds} ثانیه
+              </div>
+            )}
+
             {roomState.phase === 'ended' && (
-              <div className="text-sm font-bold text-[#F0A94F]">{roomState.winnerMessage}</div>
+              <div className="text-xs sm:text-sm font-bold text-[#F0A94F]">{roomState.winnerMessage}</div>
             )}
           </div>
         )}
       </div>
 
-      {/* Unified Collapsible Bottom Control Dock (Zero Viewport Occlusion) */}
+      {/* Selected 3D Player Mini-Card (triggered by directly clicking any seat/cup on the 3D table) */}
+      {selectedPlayer && (
+        <div className="pointer-events-auto self-center sm:self-end mb-2 w-72 rounded-2xl border border-[#D98A36]/35 bg-[#1B1410]/96 p-3.5 shadow-2xl">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border-2 bg-[#120E0C] text-lg"
+                style={{ borderColor: selectedPlayer.color }}
+              >
+                {selectedPlayer.avatar}
+              </span>
+              <div className="min-w-0">
+                <div className="truncate text-sm font-bold text-[#F5EDE3]">{selectedPlayer.name}</div>
+                <div className="text-[11px] text-[#A3917E] tabular-nums">
+                  {selectedPlayer.score} امتیاز
+                  {selectedPlayer.streak >= 2 ? ` · 🔥 استریک ${selectedPlayer.streak}` : ''}
+                  {selectedPlayer.id === roomState.hostId ? ' · میزبان' : selectedPlayer.isBot ? ' · ربات هوشمند' : ''}
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={onClearSelectedPlayer}
+              aria-label="بستن کارت بازیکن"
+              className="flex h-7 w-7 items-center justify-center rounded-lg text-[#A3917E] hover:bg-[#261C16] hover:text-[#F5EDE3]"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+          <div className="mt-2.5 flex items-center justify-between border-t border-[#D98A36]/15 pt-2">
+            <span className="text-[11px] text-[#D6C7B5]">ارسال ری‌اکشن به سمت فنجان او:</span>
+            <div className="flex items-center gap-1">
+              {(['☕', '👏', '🔥'] as const).map((em) => (
+                <button
+                  key={em}
+                  type="button"
+                  onClick={() => onSendReaction(em, selectedPlayer.id)}
+                  className="flex h-7 w-7 items-center justify-center rounded-lg border border-[#F5EDE3]/10 bg-[#261C16] text-sm hover:border-[#F0A94F]"
+                >
+                  {em}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Unified Collapsible Bottom Control Dock */}
       <div className="pointer-events-none flex flex-col items-center">
-        {/* Collapse / Expand Handle */}
         <button
           type="button"
           onClick={() => setDockCollapsed((v) => !v)}
@@ -362,265 +517,331 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
           )}
         </button>
 
-        {/* Bottom Dock Container */}
         <div
-          className={`pointer-events-auto w-full max-w-4xl rounded-2xl border border-[#D98A36]/25 bg-[#18120E]/95 p-4 transition-transform duration-200 ease-out ${
-            dockCollapsed ? 'translate-y-[120%] opacity-0 pointer-events-none h-0 p-0 overflow-hidden' : 'translate-y-0 opacity-100'
+          className={`pointer-events-auto w-full max-w-4xl rounded-2xl border border-[#D98A36]/25 bg-[#18120E]/95 p-3.5 sm:p-4 transition-transform duration-200 ease-out ${
+            dockCollapsed
+              ? 'translate-y-[120%] opacity-0 pointer-events-none h-0 p-0 overflow-hidden'
+              : 'translate-y-0 opacity-100'
           }`}
         >
-          {/* Phase-Specific Controls */}
-          {roomState.phase === 'setup' && (
-            <div>
-              {isHost ? (
-                <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
-                  <div className="flex items-center gap-2 text-xs font-bold text-[#F0A94F] whitespace-nowrap">
-                    <Crown className="h-4 w-4" />
-                    <span>شما میزبان هستید</span>
-                  </div>
-                  <div className="flex flex-1 items-center gap-2">
-                    <input
-                      type="text"
-                      value={secretInput}
-                      maxLength={40}
-                      onChange={(e) => setSecretInput(e.target.value)}
-                      placeholder="کلمه مخفی فارسی (مثلاً: پروانه)"
-                      className="min-w-0 flex-1 rounded-xl border border-[#D98A36]/25 bg-[#120E0C] px-3.5 py-2 text-sm text-[#F5EDE3] placeholder-[#A3917E] outline-none focus:border-[#D98A36]"
-                    />
-                    <button
-                      type="button"
-                      onClick={onRequestWordSuggestion}
-                      title="پیشنهاد کلمه تصادفی از این دسته‌بندی"
-                      className="flex items-center gap-1 rounded-xl border border-[#D98A36]/30 bg-[#261C16] px-3 py-2 text-xs font-semibold text-[#F0A94F] hover:bg-[#332419] whitespace-nowrap shrink-0"
-                    >
-                      <Dices className="h-4 w-4" />
-                      <span>پیشنهاد</span>
-                    </button>
-                  </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <button
-                      type="button"
-                      disabled={secretInput.trim().length < 2}
-                      onClick={() => onSetSecret(secretInput.trim())}
-                      className="rounded-xl border border-[#D98A36]/40 bg-[#2A1F17] px-4 py-2 text-xs font-bold text-[#F5EDE3] hover:bg-[#3A2A1E] disabled:opacity-40 whitespace-nowrap"
-                    >
-                      {roomState.hasSecret ? 'تغییر کلمه' : 'ثبت کلمه'}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={!roomState.hasSecret}
-                      onClick={onStartRound}
-                      className="rounded-xl bg-[#D98A36] px-5 py-2 text-xs font-bold text-[#120E0C] hover:bg-[#F0A94F] disabled:opacity-40 whitespace-nowrap"
-                    >
-                      شروع راند {roomState.roundNumber}
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <div className="flex flex-wrap items-center justify-between gap-2 text-sm text-[#D6C7B5]">
-                  <span>
-                    میزبان (<strong className="text-[#F0A94F]">{hostPlayer?.name || 'میزبان'}</strong>) در حال انتخاب کلمه مخفی است...
-                  </span>
-                  <span className="text-xs text-[#A3917E]">
-                    می‌توانید تا شروع راند در چت‌روم گفتگو کنید یا ری‌اکشن بفرستید.
-                  </span>
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* Phase: Clue (No Active Clue Yet) */}
-          {roomState.phase === 'clue' && !clue && (
-            <div>
-              {isHost ? (
-                <div className="flex flex-wrap items-center justify-between gap-3 text-sm text-[#D6C7B5]">
-                  <span>منتظر ارسال سرنخ از طرف بازیکنان روی میز هستید...</span>
-                  <button
-                    type="button"
-                    onClick={onEndGame}
-                    className="rounded-lg border border-[#D9534F]/35 bg-[#2A1715] px-3 py-1.5 text-xs font-semibold text-[#F29A97] hover:bg-[#D9534F] hover:text-white whitespace-nowrap"
-                  >
-                    پایان راند
-                  </button>
-                </div>
-              ) : (
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    if (!clueWord.trim() || !clueText.trim()) return;
-                    onPostClue(clueText.trim(), clueWord.trim());
-                    setClueText('');
-                    setClueWord('');
-                  }}
-                  className="flex flex-col gap-2 sm:flex-row sm:items-center"
-                >
-                  <input
-                    type="text"
-                    value={clueWord}
-                    maxLength={40}
-                    onChange={(e) => setClueWord(e.target.value)}
-                    placeholder={`کلمه ذهنی با «${roomState.revealedPrefix}»...`}
-                    className="w-full sm:w-44 rounded-xl border border-[#D98A36]/25 bg-[#120E0C] px-3.5 py-2 text-sm text-[#F5EDE3] placeholder-[#A3917E] outline-none focus:border-[#D98A36]"
-                  />
-                  <input
-                    type="text"
-                    value={clueText}
-                    maxLength={180}
-                    onChange={(e) => setClueText(e.target.value)}
-                    placeholder="راهنمایی مبهم و هوشمندانه برای هم‌تیمی‌ها..."
-                    className="min-w-0 flex-1 rounded-xl border border-[#D98A36]/25 bg-[#120E0C] px-3.5 py-2 text-sm text-[#F5EDE3] placeholder-[#A3917E] outline-none focus:border-[#D98A36]"
-                  />
-                  <button
-                    type="submit"
-                    disabled={!clueWord.trim() || !clueText.trim()}
-                    className="rounded-xl bg-[#D98A36] px-5 py-2 text-xs font-bold text-[#120E0C] hover:bg-[#F0A94F] disabled:opacity-40 whitespace-nowrap shrink-0"
-                  >
-                    ارسال سرنخ
-                  </button>
-                </form>
-              )}
-            </div>
-          )}
-
-          {/* Phase: Clue (Active Clue on Table) OR Countdown */}
-          {(roomState.phase === 'clue' || roomState.phase === 'countdown') && clue && (
-            <div>
-              {isHost ? (
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    if (!disconnectInput.trim()) return;
-                    onDisconnectGuess(disconnectInput.trim());
-                    setDisconnectInput('');
-                  }}
-                  className="flex flex-col gap-2 sm:flex-row sm:items-center"
-                >
-                  <div className="flex items-center gap-1.5 text-xs font-bold text-[#F29A97] whitespace-nowrap">
-                    <ShieldAlert className="h-4 w-4" />
-                    <span>دیس‌کانکت میزبان:</span>
-                  </div>
-                  <input
-                    type="text"
-                    value={disconnectInput}
-                    maxLength={40}
-                    onChange={(e) => setDisconnectInput(e.target.value)}
-                    placeholder="کلمه منظور آن‌ها را سریع حدس بزنید..."
-                    className="min-w-0 flex-1 rounded-xl border border-[#D9534F]/35 bg-[#120E0C] px-3.5 py-2 text-sm text-[#F5EDE3] placeholder-[#A3917E] outline-none focus:border-[#D9534F]"
-                  />
-                  <button
-                    type="submit"
-                    disabled={!disconnectInput.trim()}
-                    className="rounded-xl bg-[#D9534F] px-5 py-2 text-xs font-bold text-white hover:bg-[#E56561] disabled:opacity-40 whitespace-nowrap shrink-0"
-                  >
-                    دیس‌کانکت!
-                  </button>
-                </form>
-              ) : roomState.phase === 'clue' ? (
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="text-xs text-[#D6C7B5]">
-                    {isClueAuthor
-                      ? 'سرنخ شما روی میز است؛ منتظر بمانید تا یکی از بازیکنان کانتکت بزند!'
-                      : 'اگر حدس زدید منظور این سرنخ چه کلمه‌ای است، سریع کانتکت بزنید:'}
-                  </div>
-                  {!isClueAuthor && (
-                    <button
-                      type="button"
-                      onClick={onConnectClue}
-                      className="flex items-center gap-2 rounded-xl bg-[#2EA87E] px-6 py-2.5 text-sm font-bold text-[#120E0C] transition-colors hover:bg-[#3AC293] whitespace-nowrap shrink-0"
-                    >
-                      <Zap className="h-4 w-4" />
-                      <span>من می‌دونم! (کانتکت)</span>
-                    </button>
-                  )}
-                </div>
-              ) : (
-                <div className="flex items-center justify-between text-sm text-[#F0A94F]">
-                  <span>ارتباط برقرار شد! میزبان {countdownSeconds} ثانیه برای دیس‌کانکت فرصت دارد.</span>
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* Phase: Submit (Blind Simultaneous Word Submission) */}
-          {roomState.phase === 'submit' && (
-            <div>
-              {canSubmitFinal && !hasSubmittedFinal ? (
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    if (!finalWordInput.trim()) return;
-                    onSubmitWord(finalWordInput.trim());
-                    setFinalWordInput('');
-                  }}
-                  className="flex flex-col gap-2 sm:flex-row sm:items-center"
-                >
-                  <div className="flex items-center gap-1.5 text-xs font-bold text-[#2EA87E] whitespace-nowrap">
-                    <Sparkles className="h-4 w-4" />
-                    <span>ثبت محرمانه تله‌پاتی:</span>
-                  </div>
-                  <input
-                    type="text"
-                    value={finalWordInput}
-                    maxLength={40}
-                    onChange={(e) => setFinalWordInput(e.target.value)}
-                    placeholder={`کلمه‌ای که با «${roomState.revealedPrefix}» شروع می‌شود...`}
-                    className="min-w-0 flex-1 rounded-xl border border-[#2EA87E]/40 bg-[#120E0C] px-3.5 py-2 text-sm text-[#F5EDE3] placeholder-[#A3917E] outline-none focus:border-[#2EA87E]"
-                  />
-                  <button
-                    type="submit"
-                    disabled={!finalWordInput.trim()}
-                    className="rounded-xl bg-[#2EA87E] px-5 py-2 text-xs font-bold text-[#120E0C] hover:bg-[#3AC293] disabled:opacity-40 whitespace-nowrap shrink-0"
-                  >
-                    ثبت کلمه
-                  </button>
-                </form>
-              ) : (
-                <div className="text-center text-sm text-[#D6C7B5]">
-                  {hasSubmittedFinal
-                    ? 'کلمه شما با موفقیت ثبت شد؛ در انتظار ثبت کلمه طرف مقابل...'
-                    : 'نویسنده سرنخ و کانتکت‌زننده در حال ثبت همزمان کلمه خود هستند...'}
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* Phase: Ended */}
-          {roomState.phase === 'ended' && (
+          {/* Live Spectator Control Strip */}
+          {isSpectator ? (
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="text-sm text-[#D6C7B5]">
-                کلمه مخفی: <strong className="text-[#F0A94F]">{roomState.revealedWord}</strong>
-                {roomState.settings.autoRotateHost && roomState.lastRoundSummary?.nextHostId && (
-                  <span className="mr-3 text-xs text-[#A3917E]">
-                    · میزبان راند بعد:{' '}
-                    {roomState.players.find((p) => p.id === roomState.lastRoundSummary?.nextHostId)?.name}
-                  </span>
-                )}
+              <div className="flex items-center gap-2 text-xs sm:text-sm text-[#D6C7B5]">
+                <Eye className="h-4 w-4 text-[#F0A94F] shrink-0" />
+                <span>
+                  در حالت <strong className="text-[#F0A94F]">تماشاگر زنده</strong> هستید؛ می‌توانید روی هر فنجان کلیک کنید، چت کنید یا ری‌اکشن بفرستید.
+                </span>
               </div>
-              <div className="flex items-center gap-2 shrink-0">
-                {canStartNextRound && (
-                  <button
-                    type="button"
-                    onClick={onNextRound}
-                    className="flex items-center gap-1.5 rounded-xl bg-[#D98A36] px-5 py-2 text-xs font-bold text-[#120E0C] hover:bg-[#F0A94F] whitespace-nowrap"
-                  >
-                    <RotateCw className="h-3.5 w-3.5" />
-                    <span>راند بعدی</span>
-                  </button>
-                )}
+              {roomState.players.length < 10 && (
                 <button
                   type="button"
-                  onClick={() => onOpenDrawer('players')}
-                  className="rounded-xl border border-[#D98A36]/25 bg-[#261C16] px-4 py-2 text-xs font-semibold text-[#F5EDE3] hover:border-[#D98A36] whitespace-nowrap"
+                  onClick={onTakeSeat}
+                  className="flex items-center gap-1.5 rounded-xl bg-[#2EA87E] px-4 py-2 text-xs font-bold text-[#120E0C] hover:bg-[#38C091] whitespace-nowrap shrink-0"
                 >
-                  جدول امتیازات
+                  <UserPlus className="h-3.5 w-3.5" />
+                  <span>نشستن پشت میز</span>
                 </button>
-              </div>
+              )}
             </div>
+          ) : (
+            <>
+              {/* Phase: Setup */}
+              {roomState.phase === 'setup' && (
+                <div className="space-y-2.5">
+                  {isHost ? (
+                    <>
+                      <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
+                        <div className="flex items-center gap-1.5 text-xs font-bold text-[#F0A94F] whitespace-nowrap">
+                          <Crown className="h-4 w-4" />
+                          <span>میزبان راند {roomState.roundNumber}</span>
+                        </div>
+                        <div className="flex flex-1 items-center gap-2">
+                          <input
+                            type="text"
+                            value={secretInput}
+                            maxLength={40}
+                            onChange={(e) => setSecretInput(e.target.value)}
+                            placeholder="کلمه مخفی فارسی (مثلاً: پروانه)"
+                            className="min-w-0 flex-1 rounded-xl border border-[#D98A36]/25 bg-[#120E0C] px-3.5 py-2 text-sm text-[#F5EDE3] placeholder-[#A3917E] outline-none focus:border-[#D98A36]"
+                          />
+                          <button
+                            type="button"
+                            onClick={onRequestWordSuggestion}
+                            title="پیشنهاد کلمه تصادفی"
+                            className="flex items-center gap-1 rounded-xl border border-[#D98A36]/30 bg-[#261C16] px-3 py-2 text-xs font-semibold text-[#F0A94F] hover:bg-[#332419] whitespace-nowrap shrink-0"
+                          >
+                            <Dices className="h-4 w-4" />
+                            <span>پیشنهاد</span>
+                          </button>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            disabled={secretInput.trim().length < 2}
+                            onClick={() => onSetSecret(secretInput.trim())}
+                            className="rounded-xl border border-[#D98A36]/40 bg-[#2A1F17] px-3.5 py-2 text-xs font-bold text-[#F5EDE3] hover:bg-[#3A2A1E] disabled:opacity-40 whitespace-nowrap"
+                          >
+                            {roomState.hasSecret ? 'تغییر کلمه' : 'ثبت کلمه'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!roomState.hasSecret}
+                            onClick={onStartRound}
+                            className="rounded-xl bg-[#D98A36] px-4 py-2 text-xs font-bold text-[#120E0C] hover:bg-[#F0A94F] disabled:opacity-40 whitespace-nowrap"
+                          >
+                            شروع راند
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Smart Bot quick seat controls */}
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#A3917E]">
+                        <span>
+                          {roomState.players.length < 3
+                            ? 'برای بازی روان‌تر با جمع کوچک، می‌توانید ربات هوشمند فارسی اضافه کنید.'
+                            : `${roomState.players.length} بازیکن آماده شروع راند هستند.`}
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={botsCount >= 3 || roomState.players.length >= 10}
+                            onClick={onAddBot}
+                            className="flex items-center gap-1 rounded-lg border border-[#2EA87E]/35 bg-[#16261F] px-2.5 py-1 text-[11px] font-bold text-[#7AE8BE] hover:bg-[#1E352B] disabled:opacity-40 whitespace-nowrap"
+                          >
+                            <Bot className="h-3.5 w-3.5" />
+                            <span>+ افزودن ربات ({botsCount}/3)</span>
+                          </button>
+                          {botsCount > 0 && (
+                            <button
+                              type="button"
+                              onClick={onRemoveBot}
+                              className="flex items-center gap-1 rounded-lg border border-[#D9534F]/30 bg-[#281614] px-2.5 py-1 text-[11px] font-semibold text-[#F29A97] hover:bg-[#381C19] whitespace-nowrap"
+                            >
+                              <UserMinus className="h-3.5 w-3.5" />
+                              <span>حذف ربات</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </>
+                  ) : (
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-sm text-[#D6C7B5]">
+                      <span>
+                        میزبان (<strong className="text-[#F0A94F]">{hostPlayer?.name || 'میزبان'}</strong>) در حال انتخاب کلمه مخفی است...
+                      </span>
+                      <span className="text-xs text-[#A3917E]">
+                        روی هر فنجان در صحنه سه‌بعدی کلیک کنید تا دوربین روی آن بازیکن فوکوس کند.
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Phase: Clue (No Active Clue Yet) */}
+              {roomState.phase === 'clue' && !clue && (
+                <div>
+                  {isHost ? (
+                    <div className="flex flex-wrap items-center justify-between gap-3 text-sm text-[#D6C7B5]">
+                      <span>منتظر ارسال سرنخ از طرف بازیکنان روی میز هستید...</span>
+                      <button
+                        type="button"
+                        onClick={onEndGame}
+                        className="rounded-lg border border-[#D9534F]/35 bg-[#2A1715] px-3 py-1.5 text-xs font-semibold text-[#F29A97] hover:bg-[#D9534F] hover:text-white whitespace-nowrap"
+                      >
+                        پایان راند
+                      </button>
+                    </div>
+                  ) : (
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        if (!clueWord.trim() || !clueText.trim()) return;
+                        onPostClue(clueText.trim(), clueWord.trim());
+                        setClueText('');
+                        setClueWord('');
+                      }}
+                      className="flex flex-col gap-2 sm:flex-row sm:items-center"
+                    >
+                      <input
+                        type="text"
+                        value={clueWord}
+                        maxLength={40}
+                        onChange={(e) => setClueWord(e.target.value)}
+                        placeholder={`کلمه ذهنی با «${roomState.revealedPrefix}»...`}
+                        className="w-full sm:w-44 rounded-xl border border-[#D98A36]/25 bg-[#120E0C] px-3.5 py-2 text-sm text-[#F5EDE3] placeholder-[#A3917E] outline-none focus:border-[#D98A36]"
+                      />
+                      <input
+                        type="text"
+                        value={clueText}
+                        maxLength={180}
+                        onChange={(e) => setClueText(e.target.value)}
+                        placeholder="راهنمایی مبهم و هوشمندانه برای هم‌تیمی‌ها..."
+                        className="min-w-0 flex-1 rounded-xl border border-[#D98A36]/25 bg-[#120E0C] px-3.5 py-2 text-sm text-[#F5EDE3] placeholder-[#A3917E] outline-none focus:border-[#D98A36]"
+                      />
+                      <button
+                        type="submit"
+                        disabled={!clueWord.trim() || !clueText.trim()}
+                        className="rounded-xl bg-[#D98A36] px-5 py-2 text-xs font-bold text-[#120E0C] hover:bg-[#F0A94F] disabled:opacity-40 whitespace-nowrap shrink-0"
+                      >
+                        ارسال سرنخ
+                      </button>
+                    </form>
+                  )}
+                </div>
+              )}
+
+              {/* Phase: Clue (Active) OR Countdown */}
+              {(roomState.phase === 'clue' || roomState.phase === 'countdown') && clue && (
+                <div>
+                  {isHost ? (
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        if (!disconnectInput.trim()) return;
+                        onDisconnectGuess(disconnectInput.trim());
+                        setDisconnectInput('');
+                      }}
+                      className="flex flex-col gap-2 sm:flex-row sm:items-center"
+                    >
+                      <div className="flex items-center gap-1.5 text-xs font-bold text-[#F29A97] whitespace-nowrap">
+                        <ShieldAlert className="h-4 w-4" />
+                        <span>دیس‌کانکت میزبان:</span>
+                      </div>
+                      <input
+                        type="text"
+                        value={disconnectInput}
+                        maxLength={40}
+                        onChange={(e) => setDisconnectInput(e.target.value)}
+                        placeholder="کلمه منظور آن‌ها را سریع حدس بزنید (+۱۰ جایزه سرعتی)..."
+                        className="min-w-0 flex-1 rounded-xl border border-[#D9534F]/35 bg-[#120E0C] px-3.5 py-2 text-sm text-[#F5EDE3] placeholder-[#A3917E] outline-none focus:border-[#D9534F]"
+                      />
+                      <button
+                        type="submit"
+                        disabled={!disconnectInput.trim()}
+                        className="rounded-xl bg-[#D9534F] px-5 py-2 text-xs font-bold text-white hover:bg-[#E56561] disabled:opacity-40 whitespace-nowrap shrink-0"
+                      >
+                        دیس‌کانکت!
+                      </button>
+                    </form>
+                  ) : roomState.phase === 'clue' ? (
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="text-xs text-[#D6C7B5]">
+                        {isClueAuthor
+                          ? 'سرنخ شما روی میز است؛ منتظر بمانید تا یکی از بازیکنان کانتکت بزند!'
+                          : 'اگر حدس زدید منظور این سرنخ چیست، سریع کانتکت بزنید (زیر ۸ ثانیه = +۱۰ سرعتی):'}
+                      </div>
+                      {!isClueAuthor && (
+                        <button
+                          type="button"
+                          onClick={onConnectClue}
+                          className="flex items-center gap-2 rounded-xl bg-[#2EA87E] px-6 py-2.5 text-sm font-bold text-[#120E0C] transition-colors hover:bg-[#3AC293] whitespace-nowrap shrink-0"
+                        >
+                          <Zap className="h-4 w-4" />
+                          <span>من می‌دونم! (کانتکت)</span>
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="flex items-center justify-between text-sm text-[#F0A94F]">
+                      <span>ارتباط برقرار شد! میزبان {countdownSeconds} ثانیه برای دیس‌کانکت فرصت دارد.</span>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Phase: Submit */}
+              {roomState.phase === 'submit' && (
+                <div>
+                  {canSubmitFinal && !hasSubmittedFinal ? (
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        if (!finalWordInput.trim()) return;
+                        onSubmitWord(finalWordInput.trim());
+                        setFinalWordInput('');
+                      }}
+                      className="flex flex-col gap-2 sm:flex-row sm:items-center"
+                    >
+                      <div className="flex items-center gap-1.5 text-xs font-bold text-[#2EA87E] whitespace-nowrap">
+                        <Sparkles className="h-4 w-4" />
+                        <span>ثبت محرمانه تله‌پاتی:</span>
+                      </div>
+                      <input
+                        type="text"
+                        value={finalWordInput}
+                        maxLength={40}
+                        onChange={(e) => setFinalWordInput(e.target.value)}
+                        placeholder={`کلمه‌ای که با «${roomState.revealedPrefix}» شروع می‌شود...`}
+                        className="min-w-0 flex-1 rounded-xl border border-[#2EA87E]/40 bg-[#120E0C] px-3.5 py-2 text-sm text-[#F5EDE3] placeholder-[#A3917E] outline-none focus:border-[#2EA87E]"
+                      />
+                      <button
+                        type="submit"
+                        disabled={!finalWordInput.trim()}
+                        className="rounded-xl bg-[#2EA87E] px-5 py-2 text-xs font-bold text-[#120E0C] hover:bg-[#3AC293] disabled:opacity-40 whitespace-nowrap shrink-0"
+                      >
+                        ثبت کلمه
+                      </button>
+                    </form>
+                  ) : (
+                    <div className="text-center text-sm text-[#D6C7B5]">
+                      {hasSubmittedFinal
+                        ? 'کلمه شما با موفقیت ثبت شد؛ در انتظار ثبت کلمه طرف مقابل...'
+                        : 'نویسنده سرنخ و کانتکت‌زننده در حال ثبت همزمان کلمه خود هستند...'}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Phase: Ended (+ Tournament Champion Podium!) */}
+              {roomState.phase === 'ended' && (
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="text-sm text-[#D6C7B5]">
+                    {roomState.tournamentFinished && roomState.tournamentChampion ? (
+                      <span className="inline-flex items-center gap-2 font-bold text-[#F4C553]">
+                        <Trophy className="h-4 w-4" />
+                        <span>
+                          قهرمان کاپ: {roomState.tournamentChampion.avatar} {roomState.tournamentChampion.name} ({roomState.tournamentChampion.score} امتیاز)
+                        </span>
+                      </span>
+                    ) : (
+                      <>
+                        کلمه مخفی: <strong className="text-[#F0A94F]">{roomState.revealedWord}</strong>
+                        {roomState.settings.autoRotateHost && nextHostObj && (
+                          <span className="mr-3 text-xs text-[#A3917E]">
+                            · میزبان راند بعد: {nextHostObj.name}
+                          </span>
+                        )}
+                      </>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {canStartNextRound && (
+                      <button
+                        type="button"
+                        onClick={onNextRound}
+                        className="flex items-center gap-1.5 rounded-xl bg-[#D98A36] px-5 py-2 text-xs font-bold text-[#120E0C] hover:bg-[#F0A94F] whitespace-nowrap"
+                      >
+                        <RotateCw className="h-3.5 w-3.5" />
+                        <span>{roomState.tournamentFinished ? 'شروع کاپ جدید' : 'راند بعدی'}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => onOpenDrawer('players')}
+                      className="rounded-xl border border-[#D98A36]/25 bg-[#261C16] px-4 py-2 text-xs font-semibold text-[#F5EDE3] hover:border-[#D98A36] whitespace-nowrap"
+                    >
+                      جدول امتیازات
+                    </button>
+                  </div>
+                </div>
+              )}
+            </>
           )}
 
-          {/* Bottom Utility Row: 3D Floating Reactions + Camera Presets */}
+          {/* Bottom Utility Row: 3D Reactions + Adaptive Graphics Toggle + Smart Camera Presets */}
           <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[#D98A36]/12 pt-2.5">
             <div className="flex items-center gap-1">
-              <span className="ml-1 hidden text-[11px] text-[#A3917E] sm:inline">ری‌اکشن روی میز:</span>
               {REACTION_EMOJIS.map((emoji) => (
                 <button
                   key={emoji}
@@ -634,28 +855,47 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
               ))}
             </div>
 
-            <div className="flex items-center gap-1 rounded-lg bg-[#120E0C] p-1">
-              <Camera className="mx-1.5 h-3.5 w-3.5 text-[#A3917E]" />
-              {(
-                [
-                  { id: 'overview', label: 'میز کامل' },
-                  { id: 'focus', label: 'کلوزآپ' },
-                  { id: 'top', label: 'نمای بالا' },
-                ] as { id: CameraPreset; label: string }[]
-              ).map((preset) => (
-                <button
-                  key={preset.id}
-                  type="button"
-                  onClick={() => onChangeCameraPreset(preset.id)}
-                  className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition-colors whitespace-nowrap ${
-                    cameraPreset === preset.id
-                      ? 'bg-[#D98A36] text-[#120E0C]'
-                      : 'text-[#A3917E] hover:text-[#F5EDE3]'
-                  }`}
-                >
-                  {preset.label}
-                </button>
-              ))}
+            <div className="flex flex-wrap items-center gap-1.5">
+              {/* Instant Turbo / Auto Graphics Toggle */}
+              <button
+                type="button"
+                onClick={onToggleGraphics}
+                title="تغییر بین تنظیم هوشمند کیفیت و حالت سریع ۶۰ فریم"
+                className={`flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                  graphicsPreference === 'turbo'
+                    ? 'border-[#2EA87E] bg-[#162820] text-[#7AE8BE]'
+                    : 'border-[#F5EDE3]/10 bg-[#120E0C] text-[#D6C7B5] hover:border-[#D98A36]/40'
+                }`}
+              >
+                <Gauge className="h-3.5 w-3.5" />
+                <span>{tierText}</span>
+              </button>
+
+              {/* Smart Director + Manual Camera Presets */}
+              <div className="flex items-center gap-0.5 rounded-lg bg-[#120E0C] p-1">
+                <Camera className="mx-1 h-3.5 w-3.5 text-[#A3917E]" />
+                {(
+                  [
+                    { id: 'auto', label: 'هوشمند' },
+                    { id: 'overview', label: 'میز' },
+                    { id: 'focus', label: 'کلوزآپ' },
+                    { id: 'top', label: 'بالا' },
+                  ] as { id: CameraPreset; label: string }[]
+                ).map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => onChangeCameraPreset(preset.id)}
+                    className={`rounded-md px-2 py-1 text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                      cameraPreset === preset.id
+                        ? 'bg-[#D98A36] text-[#120E0C]'
+                        : 'text-[#A3917E] hover:text-[#F5EDE3]'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
         </div>

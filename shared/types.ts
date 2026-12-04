@@ -2,6 +2,9 @@ export type GameMode = 'classic' | 'blitz' | 'category';
 
 export type GamePhase = 'setup' | 'clue' | 'countdown' | 'submit' | 'ended';
 
+export type GraphicsPreference = 'auto' | 'turbo';
+export type ActiveGraphicsTier = 'high' | 'balanced' | 'turbo';
+
 export type WordCategoryId =
   | 'general'
   | 'cinema'
@@ -27,9 +30,18 @@ export interface PlayerState {
   roundScore: number;
   contactsCount: number;
   disconnectsCount: number;
+  streak: number;
+  isBot?: boolean;
   disconnected: boolean;
   inVoice: boolean;
   muted: boolean;
+}
+
+export interface SpectatorState {
+  id: string;
+  name: string;
+  avatar: string;
+  color: string;
 }
 
 export interface ActiveClueState {
@@ -71,6 +83,17 @@ export interface ReactionBurst {
   playerName: string;
   emoji: string;
   color: string;
+  targetPlayerId?: string | null;
+  at: number;
+}
+
+export interface ComboEvent {
+  id: string;
+  title: string;
+  subtitle: string;
+  multiplier: number;
+  bonusPoints: number;
+  kind: 'combo' | 'speed' | 'disconnect' | 'champion';
   at: number;
 }
 
@@ -102,6 +125,14 @@ export interface RoomSettings {
   mode: GameMode;
   category: WordCategoryId;
   autoRotateHost: boolean;
+  tournamentRounds: 0 | 3 | 5;
+}
+
+export interface TournamentChampion {
+  id: string;
+  name: string;
+  avatar: string;
+  score: number;
 }
 
 export interface RoomState {
@@ -113,7 +144,7 @@ export interface RoomState {
   hasSecret: boolean;
   wordLength: number;
   revealedPrefix: string;
-  revealedWord: string | null; // Only populated when phase === 'ended'
+  revealedWord: string | null;
   currentClue: ActiveClueState | null;
   connectedPlayerId: string | null;
   countdownEndsAt: number | null;
@@ -122,7 +153,12 @@ export interface RoomState {
   submittedPlayerIds: string[];
   winnerMessage: string;
   lastRoundSummary: RoundSummary | null;
+  tableCombo: number;
+  dynamicPressureLevel: number;
+  tournamentFinished: boolean;
+  tournamentChampion: TournamentChampion | null;
   players: PlayerState[];
+  spectators: SpectatorState[];
   history: HistoryItem[];
   serverNow: number;
 }
@@ -135,8 +171,10 @@ export interface PublicRoomSummary {
   category: WordCategoryId;
   phase: GamePhase;
   playerCount: number;
+  spectatorCount: number;
   maxPlayers: number;
   roundNumber: number;
+  tournamentRounds: 0 | 3 | 5;
 }
 
 export const AVATARS = ['☕', '🦊', '🦉', '🎩', '🌙', '🎭', '🎻', '🕯️', '🐈‍⬛', '🦁', '♟️', '🌿'] as const;

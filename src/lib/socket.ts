@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   ChatMessage,
+  ComboEvent,
   PublicRoomSummary,
   ReactionBurst,
   RoomState,
@@ -39,6 +40,7 @@ function saveRoomSession(session: SavedRoomSession | null): void {
 export interface UseGameSocketCallbacks {
   onError: (message: string) => void;
   onReaction: (burst: ReactionBurst) => void;
+  onComboEvent: (event: ComboEvent) => void;
   onVoiceSignal: (from: string, signal: unknown) => void;
   onWordSuggestion: (word: string) => void;
   onRoundSummary: (summary: RoundSummary) => void;
@@ -50,6 +52,7 @@ export function useGameSocket(callbacks: UseGameSocketCallbacks) {
   const [pingMs, setPingMs] = useState<number | null>(null);
   const [clockOffsetMs, setClockOffsetMs] = useState<number>(0);
   const [playerId, setPlayerId] = useState<string | null>(null);
+  const [isSpectator, setIsSpectator] = useState<boolean>(false);
   const [roomCode, setRoomCode] = useState<string | null>(null);
   const [roomState, setRoomState] = useState<RoomState | null>(null);
   const [publicRooms, setPublicRooms] = useState<PublicRoomSummary[]>([]);
@@ -64,6 +67,7 @@ export function useGameSocket(callbacks: UseGameSocketCallbacks) {
   const callbacksRef = useRef(callbacks);
   const typingTimersRef = useRef<Map<string, number>>(new Map());
   const sessionRef = useRef<SavedRoomSession | null>(loadSavedSession());
+  const hasRttClockRef = useRef(false);
 
   callbacksRef.current = callbacks;
 
@@ -73,7 +77,6 @@ export function useGameSocket(callbacks: UseGameSocketCallbacks) {
       ws.send(JSON.stringify(payload));
       return true;
     }
-    // Queue non-ephemeral messages during brief network hiccups
     if (payload.type !== 'ping' && payload.type !== 'chat:typing') {
       if (pendingQueueRef.current.length < 20) {
         pendingQueueRef.current.push(payload);
@@ -96,11 +99,9 @@ export function useGameSocket(callbacks: UseGameSocketCallbacks) {
       reconnectAttemptRef.current = 0;
       setStatus('connected');
 
-      // Immediate RTT probe + lobby subscription
       ws.send(JSON.stringify({ type: 'ping', clientTime: Date.now() }));
       ws.send(JSON.stringify({ type: 'lobby:subscribe' }));
 
-      // Seamless automatic rejoin if player had an active seat
       const saved = sessionRef.current;
       if (saved?.roomCode && saved?.reconnectToken) {
         ws.send(
@@ -112,7 +113,6 @@ export function useGameSocket(callbacks: UseGameSocketCallbacks) {
         );
       }
 
-      // Flush queued messages
       while (pendingQueueRef.current.length > 0) {
         const queued = pendingQueueRef.current.shift();
         if (queued) ws.send(JSON.stringify(queued));
@@ -123,7 +123,7 @@ export function useGameSocket(callbacks: UseGameSocketCallbacks) {
         if (ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ type: 'ping', clientTime: Date.now() }));
         }
-      }, 5000);
+      }, 6000);
     };
 
     ws.onmessage = (event) => {
@@ -141,7 +141,9 @@ export function useGameSocket(callbacks: UseGameSocketCallbacks) {
           const rtt = Math.max(1, now - clientTime);
           setPingMs(rtt);
           if (typeof msg.serverNow === 'number') {
-            setClockOffsetMs(msg.serverNow + rtt / 2 - now);
+            const sample = msg.serverNow + rtt / 2 - now;
+            setClockOffsetMs((prev) => (hasRttClockRef.current ? prev * 0.7 + sample * 0.3 : sample));
+            hasRttClockRef.current = true;
           }
           break;
         }
@@ -152,10 +154,17 @@ export function useGameSocket(callbacks: UseGameSocketCallbacks) {
         case 'room:joined': {
           const pid = String(msg.playerId);
           const code = String(msg.roomCode);
-          const token = String(msg.reconnectToken);
-          const saved: SavedRoomSession = { playerId: pid, roomCode: code, reconnectToken: token };
-          sessionRef.current = saved;
-          saveRoomSession(saved);
+          const token = String(msg.reconnectToken || '');
+          const spectator = Boolean(msg.isSpectator);
+          setIsSpectator(spectator);
+          if (!spectator && token) {
+            const saved: SavedRoomSession = { playerId: pid, roomCode: code, reconnectToken: token };
+            sessionRef.current = saved;
+            saveRoomSession(saved);
+          } else {
+            sessionRef.current = null;
+            saveRoomSession(null);
+          }
           setPlayerId(pid);
           setRoomCode(code);
           if (Array.isArray(msg.chatLog)) {
@@ -168,6 +177,7 @@ export function useGameSocket(callbacks: UseGameSocketCallbacks) {
           saveRoomSession(null);
           setRoomCode(null);
           setRoomState(null);
+          setIsSpectator(false);
           setChatLog([]);
           break;
         }
@@ -176,6 +186,7 @@ export function useGameSocket(callbacks: UseGameSocketCallbacks) {
           saveRoomSession(null);
           setRoomCode(null);
           setRoomState(null);
+          setIsSpectator(false);
           setChatLog([]);
           setTypingUsers({});
           ws.send(JSON.stringify({ type: 'lobby:subscribe' }));
@@ -183,7 +194,8 @@ export function useGameSocket(callbacks: UseGameSocketCallbacks) {
         }
         case 'room:state': {
           const nextState = msg.state as RoomState;
-          if (typeof nextState.serverNow === 'number') {
+          // Only seed clock offset from room:state if RTT-compensated pong hasn't arrived yet
+          if (!hasRttClockRef.current && typeof nextState.serverNow === 'number') {
             setClockOffsetMs(nextState.serverNow - Date.now());
           }
           setRoomState(nextState);
@@ -230,6 +242,10 @@ export function useGameSocket(callbacks: UseGameSocketCallbacks) {
         }
         case 'reaction:burst': {
           callbacksRef.current.onReaction(msg.reaction as ReactionBurst);
+          break;
+        }
+        case 'combo:event': {
+          callbacksRef.current.onComboEvent(msg.event as ComboEvent);
           break;
         }
         case 'voice:signal': {
@@ -288,6 +304,7 @@ export function useGameSocket(callbacks: UseGameSocketCallbacks) {
     send({ type: 'room:leave' });
     setRoomCode(null);
     setRoomState(null);
+    setIsSpectator(false);
     setChatLog([]);
     setTypingUsers({});
   }, [send]);
@@ -307,6 +324,7 @@ export function useGameSocket(callbacks: UseGameSocketCallbacks) {
     connectionQuality,
     clockOffsetMs,
     playerId,
+    isSpectator,
     roomCode,
     roomState,
     publicRooms,

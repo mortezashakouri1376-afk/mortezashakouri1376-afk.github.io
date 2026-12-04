@@ -1,7 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Bot,
   CornerDownLeft,
   Crown,
+  Eye,
+  Flame,
   History,
   MessageSquare,
   Mic,
@@ -15,6 +18,7 @@ import {
   type ChatMessage,
   type HistoryItem,
   type PlayerState,
+  type SpectatorState,
 } from '../../shared/types';
 
 interface ChatDrawerProps {
@@ -24,6 +28,7 @@ interface ChatDrawerProps {
   chatLog: ChatMessage[];
   history: HistoryItem[];
   players: PlayerState[];
+  spectators: SpectatorState[];
   hostId: string;
   myPlayerId: string | null;
   typingUsers: Record<string, string>;
@@ -39,6 +44,7 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
   chatLog,
   history,
   players,
+  spectators,
   hostId,
   myPlayerId,
   typingUsers,
@@ -62,6 +68,16 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
     }
   }, [chatLog.length, open, tab]);
 
+  // Bug fix: clean up typing debounce timer on unmount to prevent post-leave socket errors
+  useEffect(() => {
+    return () => {
+      if (typingTimeoutRef.current) {
+        window.clearTimeout(typingTimeoutRef.current);
+        typingTimeoutRef.current = null;
+      }
+    };
+  }, []);
+
   const handleInputChange = (value: string) => {
     setText(value);
     if (value.trim().length > 0) {
@@ -69,8 +85,13 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
       if (typingTimeoutRef.current) window.clearTimeout(typingTimeoutRef.current);
       typingTimeoutRef.current = window.setTimeout(() => {
         onTypingChange(false);
+        typingTimeoutRef.current = null;
       }, 2200);
     } else {
+      if (typingTimeoutRef.current) {
+        window.clearTimeout(typingTimeoutRef.current);
+        typingTimeoutRef.current = null;
+      }
       onTypingChange(false);
     }
   };
@@ -79,6 +100,10 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
     e.preventDefault();
     const cleaned = text.trim();
     if (!cleaned) return;
+    if (typingTimeoutRef.current) {
+      window.clearTimeout(typingTimeoutRef.current);
+      typingTimeoutRef.current = null;
+    }
     onSendChat(cleaned, replyTo?.id);
     setText('');
     setReplyTo(null);
@@ -86,6 +111,7 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
   };
 
   const typingNames = Object.values(typingUsers).filter(Boolean);
+  const sortedPlayers = [...players].sort((a, b) => b.score - a.score);
 
   return (
     <aside
@@ -115,7 +141,7 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
             }`}
           >
             <Users className="h-3.5 w-3.5" />
-            <span className="tabular-nums">بازیکنان ({players.length})</span>
+            <span className="tabular-nums">میز ({players.length})</span>
           </button>
           <button
             type="button"
@@ -194,14 +220,12 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
             <div ref={scrollEndRef} />
           </div>
 
-          {/* Typing indicator */}
           {typingNames.length > 0 && (
             <div className="px-4 py-1 text-xs text-[#D98A36]">
               {typingNames.join('، ')} در حال نوشتن...
             </div>
           )}
 
-          {/* Quick message buttons */}
           <div className="flex gap-1.5 overflow-x-auto border-t border-[#D98A36]/12 px-3 py-2">
             {QUICK_CHAT_PHRASES.map((phrase) => (
               <button
@@ -215,7 +239,6 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
             ))}
           </div>
 
-          {/* Reply preview */}
           {replyTo && (
             <div className="flex items-center justify-between border-t border-[#D98A36]/20 bg-[#231A14] px-4 py-1.5 text-xs">
               <span className="truncate text-[#D6C7B5]">
@@ -231,7 +254,6 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
             </div>
           )}
 
-          {/* Message input */}
           <form
             onSubmit={handleSubmit}
             className="flex items-center gap-2 border-t border-[#D98A36]/15 p-3"
@@ -256,10 +278,10 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
         </>
       )}
 
-      {/* Tab 2: Players & Live Voice Waveforms */}
+      {/* Tab 2: Players (sorted by score) + Spectators */}
       {tab === 'players' && (
         <div className="flex-1 space-y-2 overflow-y-auto p-4">
-          {players.map((p) => {
+          {sortedPlayers.map((p, rank) => {
             const level = speakingLevels[p.id] || 0;
             const isHost = p.id === hostId;
             return (
@@ -276,17 +298,24 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
                   </div>
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5">
+                      <span className="text-xs font-bold text-[#A3917E] tabular-nums">#{rank + 1}</span>
                       <span className="truncate text-sm font-bold text-[#F5EDE3]">{p.name}</span>
                       {isHost && <Crown className="h-3.5 w-3.5 shrink-0 text-[#F0A94F]" />}
+                      {p.isBot && <Bot className="h-3.5 w-3.5 shrink-0 text-[#2EA87E]" />}
                     </div>
-                    <div className="text-xs text-[#A3917E] tabular-nums">
-                      {p.score} امتیاز
-                      {p.disconnected ? ' · قطع موقت' : p.id === myPlayerId ? ' · شما' : ''}
+                    <div className="flex items-center gap-1.5 text-xs text-[#A3917E] tabular-nums">
+                      <span className="text-[#F0A94F] font-semibold">{p.score} امتیاز</span>
+                      {p.streak >= 2 && (
+                        <span className="inline-flex items-center gap-0.5 text-[#E06D53]">
+                          <Flame className="h-3 w-3" />
+                          {p.streak}
+                        </span>
+                      )}
+                      {p.disconnected ? '· قطع موقت' : p.id === myPlayerId ? '· شما' : ''}
                     </div>
                   </div>
                 </div>
 
-                {/* Live Voice Audio Waveform */}
                 <div className="flex items-center gap-2 shrink-0">
                   {p.inVoice && !p.muted && (
                     <div className="flex h-5 items-end gap-0.5" aria-label="سطح صدا">
@@ -314,6 +343,27 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
               </div>
             );
           })}
+
+          {spectators.length > 0 && (
+            <div className="pt-3">
+              <div className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-[#A3917E]">
+                <Eye className="h-3.5 w-3.5" />
+                <span>تماشاگران زنده ({spectators.length})</span>
+              </div>
+              <div className="space-y-1.5">
+                {spectators.map((s) => (
+                  <div
+                    key={s.id}
+                    className="flex items-center gap-2 rounded-lg border border-[#F5EDE3]/6 bg-[#16110E] px-3 py-1.5 text-xs text-[#D6C7B5]"
+                  >
+                    <span>{s.avatar}</span>
+                    <span className="truncate font-semibold">{s.name}</span>
+                    {s.id === myPlayerId && <span className="text-[#A3917E]">(شما)</span>}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       )}
 

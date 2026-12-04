@@ -23,6 +23,10 @@ export function useVoiceChat(
   const [connecting, setConnecting] = useState(false);
   const [speakingLevels, setSpeakingLevels] = useState<Record<string, number>>({});
 
+  // Zero-render Ref read directly at 60fps by Three.js CafeArena3D
+  const speakingLevelsRef = useRef<Record<string, number>>({});
+  const lastUiSigRef = useRef<string>('');
+
   const peersRef = useRef<Map<string, VoicePeer>>(new Map());
   const localStreamRef = useRef<MediaStream | null>(null);
   const localAnalyserRef = useRef<AnalyserNode | null>(null);
@@ -188,6 +192,8 @@ export function useVoiceChat(
     }
     localAnalyserRef.current = null;
     localDataRef.current = null;
+    speakingLevelsRef.current = {};
+    lastUiSigRef.current = '';
     setInVoice(false);
     setMuted(false);
     setSpeakingLevels({});
@@ -233,7 +239,8 @@ export function useVoiceChat(
             sum += n * n;
           }
           const rms = Math.sqrt(sum / localDataRef.current.length);
-          nextLevels[myId] = Math.min(1, rms * 6.5);
+          const lvl = Math.min(1, rms * 6.5);
+          if (lvl > 0.04) nextLevels[myId] = lvl;
         }
 
         for (const [id, peer] of peersRef.current.entries()) {
@@ -245,11 +252,23 @@ export function useVoiceChat(
               sum += n * n;
             }
             const rms = Math.sqrt(sum / peer.data.length);
-            nextLevels[id] = Math.min(1, rms * 6.5);
+            const lvl = Math.min(1, rms * 6.5);
+            if (lvl > 0.04) nextLevels[id] = lvl;
           }
         }
-        setSpeakingLevels(nextLevels);
-      }, 110);
+
+        // Always update zero-cost Ref for 3D scene
+        speakingLevelsRef.current = nextLevels;
+
+        // Only trigger React state update if quantized levels visibly changed
+        const sig = Object.entries(nextLevels)
+          .map(([k, v]) => `${k}:${Math.round(v * 8)}`)
+          .join(',');
+        if (sig !== lastUiSigRef.current) {
+          lastUiSigRef.current = sig;
+          setSpeakingLevels(nextLevels);
+        }
+      }, 125);
     } catch {
       onToast('دسترسی به میکروفون داده نشد.');
     } finally {
@@ -267,11 +286,13 @@ export function useVoiceChat(
     send({ type: 'voice:state', inVoice: true, muted: nextMuted });
   }, [send]);
 
-  // Sync WebRTC peers with current players in voice
+  // Sync WebRTC peers with current human players in voice
   useEffect(() => {
     if (!inVoice || !playerId) return;
     const voicePeerIds = new Set(
-      players.filter((p) => p.inVoice && !p.disconnected && p.id !== playerId).map((p) => p.id)
+      players
+        .filter((p) => !p.isBot && p.inVoice && !p.disconnected && p.id !== playerId)
+        .map((p) => p.id)
     );
     for (const id of voicePeerIds) {
       ensurePeer(id);
@@ -283,7 +304,6 @@ export function useVoiceChat(
     }
   }, [closePeer, ensurePeer, inVoice, playerId, players]);
 
-  // Clean up on unmount
   useEffect(() => {
     return () => {
       if (meterTimerRef.current) window.clearInterval(meterTimerRef.current);
@@ -305,6 +325,7 @@ export function useVoiceChat(
     muted,
     connecting,
     speakingLevels,
+    speakingLevelsRef,
     joinVoice,
     leaveVoice,
     toggleMute,

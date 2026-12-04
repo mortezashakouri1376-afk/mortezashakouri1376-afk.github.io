@@ -2,9 +2,16 @@ import React, { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import type { GamePhase, PlayerState, ReactionBurst } from '../../shared/types';
+import type {
+  ActiveGraphicsTier,
+  ComboEvent,
+  GamePhase,
+  GraphicsPreference,
+  PlayerState,
+  ReactionBurst,
+} from '../../shared/types';
 
-export type CameraPreset = 'overview' | 'focus' | 'top';
+export type CameraPreset = 'auto' | 'overview' | 'focus' | 'top';
 
 export interface CafeArena3DProps {
   players: PlayerState[];
@@ -13,10 +20,18 @@ export interface CafeArena3DProps {
   phase: GamePhase;
   clueAuthorId: string | null;
   connectedPlayerId: string | null;
-  countdownProgress: number; // 0..1 remaining
-  speakingLevels: Record<string, number>;
+  countdownEndsAt: number | null;
+  countdownTotalMs: number;
+  clockOffsetMs: number;
+  speakingLevelsRef: React.MutableRefObject<Record<string, number>>;
   recentReaction: ReactionBurst | null;
+  recentCombo: ComboEvent | null;
   cameraPreset: CameraPreset;
+  selectedPlayerId: string | null;
+  graphicsPreference: GraphicsPreference;
+  onActiveTierChange?: (tier: ActiveGraphicsTier) => void;
+  onSelectPlayer?: (playerId: string | null) => void;
+  onLanternClick?: () => void;
   isLobbyPreview?: boolean;
 }
 
@@ -24,10 +39,14 @@ interface SeatVisual {
   group: THREE.Group;
   ringMesh: THREE.Mesh;
   ringMat: THREE.MeshStandardMaterial;
+  cupMat: THREE.MeshStandardMaterial;
+  steamMesh: THREE.Mesh;
+  steamMat: THREE.MeshBasicMaterial;
   crownGroup: THREE.Group;
   badgeSprite: THREE.Sprite;
+  badgeMat: THREE.SpriteMaterial;
   badgeTexture: THREE.CanvasTexture;
-  steamMesh: THREE.Mesh;
+  hitProxy: THREE.Mesh;
   angle: number;
   basePos: THREE.Vector3;
   signature: string;
@@ -42,12 +61,14 @@ interface FloatingReactionItem {
   duration: number;
 }
 
-// Reusable scratch math objects (Zero GC in render loop)
+// Reusable module-scope math scratchpad (Zero GC inside render loop)
 const _vecA = new THREE.Vector3();
 const _vecB = new THREE.Vector3();
 const _vecC = new THREE.Vector3();
+const _vecD = new THREE.Vector3();
 const _colorTmp = new THREE.Color();
 const _dummy = new THREE.Object3D();
+const _pointer = new THREE.Vector2();
 
 function detectSoftwareWebGL(): boolean {
   try {
@@ -64,7 +85,11 @@ function detectSoftwareWebGL(): boolean {
   }
 }
 
-// Procedural Dark Walnut Tabletop Texture (100% zero external 404s)
+function detectMobileViewport(): boolean {
+  if (typeof window === 'undefined') return false;
+  return window.innerWidth < 820 || window.matchMedia?.('(pointer: coarse)').matches;
+}
+
 function createWalnutTexture(maxAnisotropy: number): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
   canvas.width = 512;
@@ -78,11 +103,10 @@ function createWalnutTexture(maxAnisotropy: number): THREE.CanvasTexture {
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, 512, 512);
 
-  // Subtle organic walnut wood grain streaks
-  for (let i = 0; i < 160; i++) {
-    const y = (i / 160) * 512;
+  for (let i = 0; i < 140; i++) {
+    const y = (i / 140) * 512;
     ctx.strokeStyle = i % 3 === 0 ? 'rgba(26, 13, 7, 0.28)' : 'rgba(130, 84, 48, 0.14)';
-    ctx.lineWidth = 1 + (i % 4) * 0.7;
+    ctx.lineWidth = 1 + (i % 4) * 0.65;
     ctx.beginPath();
     ctx.moveTo(0, y);
     for (let x = 0; x <= 512; x += 32) {
@@ -92,8 +116,7 @@ function createWalnutTexture(maxAnisotropy: number): THREE.CanvasTexture {
     ctx.stroke();
   }
 
-  // Subtle brass inlay ring detail on tabletop
-  ctx.strokeStyle = 'rgba(217, 165, 86, 0.25)';
+  ctx.strokeStyle = 'rgba(217, 165, 86, 0.26)';
   ctx.lineWidth = 3;
   ctx.beginPath();
   ctx.arc(256, 256, 182, 0, Math.PI * 2);
@@ -107,22 +130,21 @@ function createWalnutTexture(maxAnisotropy: number): THREE.CanvasTexture {
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
-  tex.anisotropy = maxAnisotropy;
+  tex.anisotropy = Math.min(4, maxAnisotropy);
   tex.needsUpdate = true;
   return tex;
 }
 
-// Procedural Parquet Cafe Floor Texture
 function createParquetTexture(maxAnisotropy: number): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
-  canvas.width = 512;
-  canvas.height = 512;
+  canvas.width = 256;
+  canvas.height = 256;
   const ctx = canvas.getContext('2d')!;
   ctx.fillStyle = '#19120E';
-  ctx.fillRect(0, 0, 512, 512);
+  ctx.fillRect(0, 0, 256, 256);
 
-  const plankW = 64;
-  const plankH = 128;
+  const plankW = 32;
+  const plankH = 64;
   for (let row = 0; row < 4; row++) {
     for (let col = 0; col < 8; col++) {
       const shade = 18 + ((row * 7 + col * 11) % 12);
@@ -136,24 +158,22 @@ function createParquetTexture(maxAnisotropy: number): THREE.CanvasTexture {
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
   tex.repeat.set(6, 6);
-  tex.anisotropy = maxAnisotropy;
+  tex.anisotropy = Math.min(4, maxAnisotropy);
   return tex;
 }
 
-// Soft radial contact shadow texture
 function createContactShadowTexture(): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
-  canvas.width = 256;
-  canvas.height = 256;
+  canvas.width = 128;
+  canvas.height = 128;
   const ctx = canvas.getContext('2d')!;
-  const g = ctx.createRadialGradient(128, 128, 10, 128, 128, 122);
-  g.addColorStop(0, 'rgba(0,0,0,0.72)');
+  const g = ctx.createRadialGradient(64, 64, 6, 64, 64, 60);
+  g.addColorStop(0, 'rgba(0,0,0,0.75)');
   g.addColorStop(0.6, 'rgba(0,0,0,0.34)');
   g.addColorStop(1, 'rgba(0,0,0,0)');
   ctx.fillStyle = g;
-  ctx.fillRect(0, 0, 256, 256);
-  const tex = new THREE.CanvasTexture(canvas);
-  return tex;
+  ctx.fillRect(0, 0, 128, 128);
+  return new THREE.CanvasTexture(canvas);
 }
 
 function createPlayerBadgeTexture(
@@ -161,56 +181,59 @@ function createPlayerBadgeTexture(
   avatar: string,
   colorHex: string,
   score: number,
+  streak: number,
   isHost: boolean,
   isMe: boolean,
+  isBot: boolean,
   disconnected: boolean
 ): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
-  canvas.width = 320;
-  canvas.height = 176;
+  canvas.width = 288;
+  canvas.height = 160;
   const ctx = canvas.getContext('2d')!;
-  ctx.clearRect(0, 0, 320, 176);
+  ctx.clearRect(0, 0, 288, 160);
 
-  // Avatar medallion circle
   ctx.save();
   ctx.beginPath();
-  ctx.arc(160, 58, 44, 0, Math.PI * 2);
+  ctx.arc(144, 52, 40, 0, Math.PI * 2);
   ctx.fillStyle = disconnected ? '#2A2421' : '#1E1612';
   ctx.fill();
-  ctx.lineWidth = isHost ? 5 : isMe ? 4.5 : 3;
+  ctx.lineWidth = isHost ? 4.5 : isMe ? 4 : 3;
   ctx.strokeStyle = isHost ? '#F0B354' : colorHex;
   ctx.stroke();
 
-  ctx.font = '44px "Vazirmatn", "Apple Color Emoji", "Segoe UI Emoji", sans-serif';
+  ctx.font = '40px "Vazirmatn", "Apple Color Emoji", "Segoe UI Emoji", sans-serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.fillStyle = '#F5EDE3';
-  ctx.fillText(avatar || '☕', 160, 61);
+  ctx.fillText(avatar || '☕', 144, 55);
   ctx.restore();
 
-  // Name & score plate
-  const plateY = 112;
+  const plateY = 100;
   ctx.save();
   ctx.fillStyle = 'rgba(20, 14, 11, 0.92)';
-  ctx.strokeStyle = isHost ? 'rgba(240, 179, 84, 0.7)' : 'rgba(217, 169, 108, 0.28)';
+  ctx.strokeStyle = isHost ? 'rgba(240, 179, 84, 0.72)' : 'rgba(217, 169, 108, 0.28)';
   ctx.lineWidth = 2;
   ctx.beginPath();
-  ctx.roundRect(36, plateY, 248, 52, 14);
+  ctx.roundRect(24, plateY, 240, 50, 13);
   ctx.fill();
   ctx.stroke();
 
   ctx.direction = 'rtl';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.font = '700 22px "Vazirmatn", sans-serif';
+  ctx.font = '700 20px "Vazirmatn", sans-serif';
   ctx.fillStyle = disconnected ? '#8A7B6D' : '#F5EDE3';
   const truncated = name.length > 13 ? `${name.slice(0, 12)}…` : name;
-  ctx.fillText(isMe ? `${truncated} (شما)` : truncated, 160, plateY + 18);
+  const label = isMe ? `${truncated} (شما)` : truncated;
+  ctx.fillText(label, 144, plateY + 17);
 
-  ctx.font = '600 16px "Vazirmatn", sans-serif';
+  ctx.font = '600 14px "Vazirmatn", sans-serif';
   ctx.fillStyle = '#D98A36';
-  const meta = disconnected ? 'قطع موقت' : `${score} امتیاز${isHost ? ' · میزبان' : ''}`;
-  ctx.fillText(meta, 160, plateY + 39);
+  const streakPart = streak >= 2 ? ` · 🔥${streak}` : '';
+  const rolePart = isHost ? ' · میزبان' : isBot ? ' · هوشمند' : '';
+  const meta = disconnected ? 'قطع موقت' : `${score} امتیاز${rolePart}${streakPart}`;
+  ctx.fillText(meta, 144, plateY + 36);
   ctx.restore();
 
   const tex = new THREE.CanvasTexture(canvas);
@@ -221,107 +244,25 @@ function createPlayerBadgeTexture(
 
 function createReactionTexture(emoji: string, colorHex: string): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
-  canvas.width = 160;
-  canvas.height = 160;
+  canvas.width = 128;
+  canvas.height = 128;
   const ctx = canvas.getContext('2d')!;
-  const grad = ctx.createRadialGradient(80, 80, 14, 80, 80, 72);
+  const grad = ctx.createRadialGradient(64, 64, 10, 64, 64, 58);
   grad.addColorStop(0, `${colorHex}88`);
   grad.addColorStop(0.65, `${colorHex}26`);
   grad.addColorStop(1, 'rgba(0,0,0,0)');
   ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, 160, 160);
+  ctx.fillRect(0, 0, 128, 128);
 
-  ctx.font = '74px "Apple Color Emoji", "Segoe UI Emoji", "Vazirmatn", sans-serif';
+  ctx.font = '60px "Apple Color Emoji", "Segoe UI Emoji", "Vazirmatn", sans-serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillText(emoji, 80, 84);
+  ctx.fillText(emoji, 64, 68);
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.needsUpdate = true;
   return tex;
-}
-
-// Build composite 3-12 part ceramic espresso cup + saucer
-function buildCoffeeCupGroup(accentColor: string, brassMat: THREE.Material): THREE.Group {
-  const group = new THREE.Group();
-
-  // Saucer (LatheGeometry)
-  const saucerPts = [
-    new THREE.Vector2(0, 0),
-    new THREE.Vector2(0.14, 0),
-    new THREE.Vector2(0.24, 0.03),
-    new THREE.Vector2(0.22, 0.042),
-    new THREE.Vector2(0.12, 0.015),
-    new THREE.Vector2(0, 0.015),
-  ];
-  const ceramicMat = new THREE.MeshStandardMaterial({
-    color: 0xeae0d2,
-    roughness: 0.28,
-    metalness: 0.05,
-  });
-  const saucer = new THREE.Mesh(new THREE.LatheGeometry(saucerPts, 20), ceramicMat);
-  saucer.receiveShadow = true;
-  group.add(saucer);
-
-  // Cup body (LatheGeometry)
-  const cupPts = [
-    new THREE.Vector2(0.09, 0.015),
-    new THREE.Vector2(0.135, 0.04),
-    new THREE.Vector2(0.155, 0.2),
-    new THREE.Vector2(0.142, 0.2),
-    new THREE.Vector2(0.12, 0.05),
-    new THREE.Vector2(0, 0.05),
-  ];
-  const cupMat = new THREE.MeshStandardMaterial({
-    color: accentColor,
-    roughness: 0.34,
-    metalness: 0.08,
-  });
-  const cup = new THREE.Mesh(new THREE.LatheGeometry(cupPts, 20), cupMat);
-  cup.castShadow = true;
-  cup.receiveShadow = true;
-  group.add(cup);
-
-  // Handle
-  const handle = new THREE.Mesh(new THREE.TorusGeometry(0.058, 0.016, 10, 18, Math.PI * 1.1), cupMat);
-  handle.position.set(0.15, 0.12, 0);
-  handle.rotation.z = -Math.PI * 0.55;
-  group.add(handle);
-
-  // Coffee crema surface
-  const crema = new THREE.Mesh(
-    new THREE.CircleGeometry(0.135, 18),
-    new THREE.MeshStandardMaterial({ color: 0x4b2a16, roughness: 0.16, metalness: 0.1 })
-  );
-  crema.rotation.x = -Math.PI / 2;
-  crema.position.y = 0.175;
-  group.add(crema);
-
-  // Tiny brass rim band
-  const rim = new THREE.Mesh(new THREE.TorusGeometry(0.148, 0.006, 8, 24), brassMat);
-  rim.rotation.x = Math.PI / 2;
-  rim.position.y = 0.198;
-  group.add(rim);
-
-  return group;
-}
-
-// Build composite brass crown for current host
-function buildCrownGroup(brassMat: THREE.Material): THREE.Group {
-  const crown = new THREE.Group();
-  const baseRing = new THREE.Mesh(new THREE.TorusGeometry(0.16, 0.024, 10, 24), brassMat);
-  baseRing.rotation.x = Math.PI / 2;
-  crown.add(baseRing);
-
-  const spikeGeo = new THREE.ConeGeometry(0.036, 0.15, 6);
-  for (let i = 0; i < 5; i++) {
-    const a = (i / 5) * Math.PI * 2;
-    const spike = new THREE.Mesh(spikeGeo, brassMat);
-    spike.position.set(Math.cos(a) * 0.155, 0.075, Math.sin(a) * 0.155);
-    crown.add(spike);
-  }
-  return crown;
 }
 
 const PHASE_COLORS: Record<GamePhase, number> = {
@@ -332,11 +273,21 @@ const PHASE_COLORS: Record<GamePhase, number> = {
   ended: 0xf4c553,
 };
 
-const CAMERA_TARGETS: Record<CameraPreset, { pos: [number, number, number]; target: [number, number, number] }> = {
+const CAMERA_TARGETS: Record<
+  Exclude<CameraPreset, 'auto'>,
+  { pos: [number, number, number]; target: [number, number, number] }
+> = {
   overview: { pos: [0, 5.1, 7.2], target: [0, 0.55, 0] },
   focus: { pos: [0, 3.25, 4.5], target: [0, 0.65, 0] },
   top: { pos: [0, 8.6, 2.2], target: [0, 0.25, 0] },
 };
+
+const DEMO_PLAYERS: PlayerState[] = [
+  { id: 'demo1', name: 'سارا', avatar: '☕', color: '#D98A36', score: 140, roundScore: 0, contactsCount: 0, disconnectsCount: 0, streak: 2, disconnected: false, inVoice: false, muted: false },
+  { id: 'demo2', name: 'آرش', avatar: '🦊', color: '#2EA87E', score: 110, roundScore: 0, contactsCount: 0, disconnectsCount: 0, streak: 0, disconnected: false, inVoice: false, muted: false },
+  { id: 'demo3', name: 'نیلوفر', avatar: '🌙', color: '#E06D53', score: 95, roundScore: 0, contactsCount: 0, disconnectsCount: 0, streak: 0, disconnected: false, inVoice: false, muted: false },
+  { id: 'demo4', name: 'آوا (ربات)', avatar: '🦉', color: '#5B9BD5', score: 80, roundScore: 0, contactsCount: 0, disconnectsCount: 0, streak: 0, isBot: true, disconnected: false, inVoice: false, muted: false },
+];
 
 export const CafeArena3D: React.FC<CafeArena3DProps> = (props) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
@@ -345,13 +296,46 @@ export const CafeArena3D: React.FC<CafeArena3DProps> = (props) => {
 
   const [contextLost, setContextLost] = useState(false);
 
-  // Refs to trigger reactive updates without re-creating the WebGL context
+  // Dirty flags & event queues so the 60fps loop runs with zero allocations
+  const seatsDirtyRef = useRef(true);
+  const arcDirtyRef = useRef(true);
+  const tierDirtyRef = useRef(true);
   const reactionQueueRef = useRef<ReactionBurst[]>([]);
   const lastReactionIdRef = useRef<string | null>(null);
-  const presetTransitionRef = useRef<{ active: boolean; preset: CameraPreset }>({
+  const lastComboIdRef = useRef<string | null>(null);
+  const shockwaveRef = useRef<{ active: boolean; elapsed: number; color: number }>({
     active: false,
-    preset: props.cameraPreset,
+    elapsed: 0,
+    color: 0xf4c553,
   });
+  const cameraGoalRef = useRef<{
+    active: boolean;
+    pos: THREE.Vector3;
+    target: THREE.Vector3;
+    userOverrode: boolean;
+  }>({
+    active: false,
+    pos: new THREE.Vector3(...CAMERA_TARGETS.overview.pos),
+    target: new THREE.Vector3(...CAMERA_TARGETS.overview.target),
+    userOverrode: false,
+  });
+
+  useEffect(() => {
+    seatsDirtyRef.current = true;
+    arcDirtyRef.current = true;
+  }, [props.players, props.hostId, props.myPlayerId, props.isLobbyPreview]);
+
+  useEffect(() => {
+    arcDirtyRef.current = true;
+    // Re-engage smart camera director on dramatic phase/clue shifts
+    if (props.cameraPreset === 'auto') {
+      cameraGoalRef.current.userOverrode = false;
+    }
+  }, [props.clueAuthorId, props.connectedPlayerId, props.phase, props.cameraPreset]);
+
+  useEffect(() => {
+    tierDirtyRef.current = true;
+  }, [props.graphicsPreference]);
 
   useEffect(() => {
     if (props.recentReaction && props.recentReaction.id !== lastReactionIdRef.current) {
@@ -361,14 +345,43 @@ export const CafeArena3D: React.FC<CafeArena3DProps> = (props) => {
   }, [props.recentReaction]);
 
   useEffect(() => {
-    presetTransitionRef.current = { active: true, preset: props.cameraPreset };
+    if (props.recentCombo && props.recentCombo.id !== lastComboIdRef.current) {
+      lastComboIdRef.current = props.recentCombo.id;
+      shockwaveRef.current = {
+        active: true,
+        elapsed: 0,
+        color:
+          props.recentCombo.kind === 'disconnect'
+            ? 0xe64c3c
+            : props.recentCombo.kind === 'champion'
+              ? 0xf4c553
+              : 0x3be0a4,
+      };
+    }
+  }, [props.recentCombo]);
+
+  useEffect(() => {
+    cameraGoalRef.current.userOverrode = false;
+    if (props.cameraPreset !== 'auto') {
+      const cfg = CAMERA_TARGETS[props.cameraPreset];
+      cameraGoalRef.current.pos.set(...cfg.pos);
+      cameraGoalRef.current.target.set(...cfg.target);
+      cameraGoalRef.current.active = true;
+    }
   }, [props.cameraPreset]);
+
+  useEffect(() => {
+    if (props.selectedPlayerId) {
+      cameraGoalRef.current.userOverrode = false;
+    }
+  }, [props.selectedPlayerId]);
 
   useEffect(() => {
     const container = mountRef.current;
     if (!container) return;
 
     const isSoftwareGl = detectSoftwareWebGL();
+    const isMobile = detectMobileViewport();
     const width = container.clientWidth || window.innerWidth;
     const height = container.clientHeight || window.innerHeight;
 
@@ -376,26 +389,24 @@ export const CafeArena3D: React.FC<CafeArena3DProps> = (props) => {
     scene.background = new THREE.Color(0x120e0c);
     scene.fog = new THREE.FogExp2(0x120e0c, 0.052);
 
-    const camera = new THREE.PerspectiveCamera(42, width / height, 0.1, 60);
+    const camera = new THREE.PerspectiveCamera(42, width / height, 0.1, 55);
     camera.position.set(...CAMERA_TARGETS.overview.pos);
 
     const renderer = new THREE.WebGLRenderer({
-      antialias: !isSoftwareGl,
+      antialias: !isSoftwareGl && !isMobile,
       powerPreference: 'high-performance',
+      stencil: false,
     });
     renderer.setSize(width, height);
-    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.12;
-    renderer.shadowMap.enabled = !isSoftwareGl;
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.shadowMap.type = isMobile ? THREE.PCFShadowMap : THREE.PCFSoftShadowMap;
 
     const maxAnisotropy = renderer.capabilities.getMaxAnisotropy();
     container.innerHTML = '';
     container.appendChild(renderer.domElement);
 
-    // WebGL Context Loss/Restore handlers
     const onContextLost = (e: Event) => {
       e.preventDefault();
       setContextLost(true);
@@ -410,55 +421,49 @@ export const CafeArena3D: React.FC<CafeArena3DProps> = (props) => {
     scene.environment = envTarget.texture;
     pmremGenerator.dispose();
 
-    // OrbitControls with smooth damping (disabled on software WebGL for clean pacing)
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.target.set(...CAMERA_TARGETS.overview.target);
     controls.enableDamping = !isSoftwareGl;
-    controls.dampingFactor = 0.07;
+    controls.dampingFactor = 0.075;
     controls.enablePan = false;
-    controls.minDistance = 3.5;
-    controls.maxDistance = 11.5;
+    controls.minDistance = 3.4;
+    controls.maxDistance = 11.2;
     controls.minPolarAngle = 0.22;
     controls.maxPolarAngle = Math.PI / 2.25;
     controls.addEventListener('start', () => {
-      presetTransitionRef.current.active = false;
+      cameraGoalRef.current.active = false;
+      cameraGoalRef.current.userOverrode = true;
     });
 
-    // ── Warm/Cool Late-Night Café 3-Point Lighting Rig (<= 2 shadow casters) ──
-    const hemiLight = new THREE.HemisphereLight(0x6d7fa8, 0x26170f, 0.55);
+    // ── Warm/Cool Late-Night Café 3-Point Lighting Rig (1 Shadow Caster) ──
+    const hemiLight = new THREE.HemisphereLight(0x6d7fa8, 0x26170f, 0.58);
     scene.add(hemiLight);
 
-    // Overhead warm pendant key light
     const keySpot = new THREE.SpotLight(0xffbd73, 44, 24, Math.PI / 3.1, 0.65, 1.7);
     keySpot.position.set(0, 6.4, 0.25);
     keySpot.target.position.set(0, 0, 0);
     scene.add(keySpot.target);
-    keySpot.castShadow = !isSoftwareGl;
-    keySpot.shadow.mapSize.set(1024, 1024);
     keySpot.shadow.bias = -0.0005;
     keySpot.shadow.normalBias = 0.02;
     scene.add(keySpot);
 
-    // Center candle/lantern warm point light
     const lanternLight = new THREE.PointLight(0xff9b42, 6.5, 9, 1.8);
     lanternLight.position.set(0, 1.05, 0);
     scene.add(lanternLight);
 
-    // Soft cool twilight rim directional light from café window side
     const rimLight = new THREE.DirectionalLight(0x88a8d8, 0.72);
     rimLight.position.set(-6, 4.5, -5.5);
     scene.add(rimLight);
 
-    // ── Shared PBR Materials ──
+    // ── Shared Procedural Textures & Pooled Materials (Zero Duplication!) ──
     const walnutTex = createWalnutTexture(maxAnisotropy);
     const parquetTex = createParquetTexture(maxAnisotropy);
     const shadowTex = createContactShadowTexture();
 
-    const brassMat = new THREE.MeshPhysicalMaterial({
+    const brassMat = new THREE.MeshStandardMaterial({
       color: 0xd8a354,
-      metalness: 0.92,
-      roughness: 0.22,
-      clearcoat: 0.35,
+      metalness: 0.9,
+      roughness: 0.24,
     });
     const darkOakMat = new THREE.MeshStandardMaterial({
       color: 0x291810,
@@ -470,40 +475,81 @@ export const CafeArena3D: React.FC<CafeArena3DProps> = (props) => {
       roughness: 0.52,
       metalness: 0.78,
     });
+    const sharedCeramicMat = new THREE.MeshStandardMaterial({
+      color: 0xeae0d2,
+      roughness: 0.28,
+      metalness: 0.05,
+    });
+    const sharedCremaMat = new THREE.MeshStandardMaterial({
+      color: 0x4b2a16,
+      roughness: 0.16,
+      metalness: 0.1,
+    });
+    const invisibleProxyMat = new THREE.MeshBasicMaterial({ visible: false });
 
-    // ── Café Floor & Warm Backdrop Architecture ──
-    const floor = new THREE.Mesh(
-      new THREE.CircleGeometry(18, 48),
-      new THREE.MeshStandardMaterial({
-        map: parquetTex,
-        roughness: 0.74,
-        metalness: 0.06,
-      })
+    // ── Shared Pooled Seat Geometries (Built ONCE, shared across all players) ──
+    const seatPadGeo = new THREE.CylinderGeometry(0.42, 0.45, 0.04, 18);
+    const seatRingGeo = new THREE.TorusGeometry(0.45, 0.024, 8, 28);
+    const saucerGeo = new THREE.LatheGeometry(
+      [
+        new THREE.Vector2(0, 0),
+        new THREE.Vector2(0.14, 0),
+        new THREE.Vector2(0.24, 0.03),
+        new THREE.Vector2(0.22, 0.042),
+        new THREE.Vector2(0.12, 0.015),
+        new THREE.Vector2(0, 0.015),
+      ],
+      16
     );
+    const cupBodyGeo = new THREE.LatheGeometry(
+      [
+        new THREE.Vector2(0.09, 0.015),
+        new THREE.Vector2(0.135, 0.04),
+        new THREE.Vector2(0.155, 0.2),
+        new THREE.Vector2(0.142, 0.2),
+        new THREE.Vector2(0.12, 0.05),
+        new THREE.Vector2(0, 0.05),
+      ],
+      16
+    );
+    const cupHandleGeo = new THREE.TorusGeometry(0.058, 0.016, 8, 14, Math.PI * 1.1);
+    const cremaGeo = new THREE.CircleGeometry(0.135, 14);
+    const cupRimGeo = new THREE.TorusGeometry(0.148, 0.006, 6, 18);
+    const steamGeo = new THREE.CylinderGeometry(0.03, 0.07, 0.26, 6, 1, true);
+    const crownRingGeo = new THREE.TorusGeometry(0.16, 0.024, 8, 20);
+    const crownSpikeGeo = new THREE.ConeGeometry(0.036, 0.15, 5);
+    const seatHitProxyGeo = new THREE.CylinderGeometry(0.55, 0.55, 1.45, 10);
+
+    // ── Café Floor & Contact Shadow Grounding ──
+    const floorGeo = new THREE.CircleGeometry(18, 36);
+    const floorMat = new THREE.MeshStandardMaterial({
+      map: parquetTex,
+      roughness: 0.74,
+      metalness: 0.06,
+    });
+    const floor = new THREE.Mesh(floorGeo, floorMat);
     floor.rotation.x = -Math.PI / 2;
     floor.position.y = -2.0;
     floor.receiveShadow = true;
     scene.add(floor);
 
-    // Contact shadow grounding directly under table
-    const tableShadow = new THREE.Mesh(
-      new THREE.PlaneGeometry(7.2, 7.2),
-      new THREE.MeshBasicMaterial({
-        map: shadowTex,
-        transparent: true,
-        depthWrite: false,
-        opacity: 0.75,
-      })
-    );
+    const tableShadowGeo = new THREE.PlaneGeometry(7.2, 7.2);
+    const tableShadowMat = new THREE.MeshBasicMaterial({
+      map: shadowTex,
+      transparent: true,
+      depthWrite: false,
+      opacity: 0.75,
+    });
+    const tableShadow = new THREE.Mesh(tableShadowGeo, tableShadowMat);
     tableShadow.rotation.x = -Math.PI / 2;
     tableShadow.position.y = -1.98;
     scene.add(tableShadow);
 
-    // Background warm café wainscoting arches & bokeh sconces (gives cozy depth!)
+    // Background warm bokeh sconces (shared geometries)
     const wallRadius = 11.5;
-    const sconceGeo = new THREE.SphereGeometry(0.18, 12, 12);
+    const sconceGeo = new THREE.SphereGeometry(0.18, 10, 10);
     const sconceMat = new THREE.MeshBasicMaterial({ color: 0xffc882 });
-    const sconceShadeGeo = new THREE.CylinderGeometry(0.14, 0.26, 0.35, 14, 1, true);
+    const sconceShadeGeo = new THREE.CylinderGeometry(0.14, 0.26, 0.35, 12, 1, true);
     for (let i = 0; i < 8; i++) {
       const a = (i / 8) * Math.PI * 2 + 0.3;
       const sconceGroup = new THREE.Group();
@@ -515,120 +561,116 @@ export const CafeArena3D: React.FC<CafeArena3DProps> = (props) => {
       scene.add(sconceGroup);
     }
 
-    // ── Composite Hero Model 1: Artisan Round Walnut Café Table ──
+    // ── Composite Hero Model 1: Round Walnut Café Table ──
     const tableGroup = new THREE.Group();
     const tabletopRadius = 2.95;
 
-    // Walnut top slab (surface at Y = 0)
-    const tableTop = new THREE.Mesh(
-      new THREE.CylinderGeometry(tabletopRadius, tabletopRadius - 0.04, 0.18, 56),
-      new THREE.MeshPhysicalMaterial({
-        map: walnutTex,
-        roughness: 0.32,
-        metalness: 0.04,
-        clearcoat: 0.55,
-        clearcoatRoughness: 0.24,
-      })
-    );
+    const tableTopGeo = new THREE.CylinderGeometry(tabletopRadius, tabletopRadius - 0.04, 0.18, 44);
+    const tableTopMat = new THREE.MeshStandardMaterial({
+      map: walnutTex,
+      roughness: 0.3,
+      metalness: 0.06,
+    });
+    const tableTop = new THREE.Mesh(tableTopGeo, tableTopMat);
     tableTop.position.y = -0.09;
     tableTop.receiveShadow = true;
     tableTop.castShadow = true;
     tableGroup.add(tableTop);
 
-    // Beveled brushed brass outer rim
-    const brassRim = new THREE.Mesh(new THREE.TorusGeometry(tabletopRadius, 0.045, 14, 72), brassMat);
+    const brassRimGeo = new THREE.TorusGeometry(tabletopRadius, 0.045, 10, 56);
+    const brassRim = new THREE.Mesh(brassRimGeo, brassMat);
     brassRim.rotation.x = Math.PI / 2;
     brassRim.position.y = -0.05;
     tableGroup.add(brassRim);
 
-    // Under-apron trim
-    const apron = new THREE.Mesh(
-      new THREE.CylinderGeometry(tabletopRadius - 0.32, tabletopRadius - 0.38, 0.16, 40),
-      darkOakMat
-    );
+    const apronGeo = new THREE.CylinderGeometry(tabletopRadius - 0.32, tabletopRadius - 0.38, 0.16, 32);
+    const apron = new THREE.Mesh(apronGeo, darkOakMat);
     apron.position.y = -0.24;
     tableGroup.add(apron);
 
-    // Carved pedestal column (LatheGeometry)
-    const pedPts = [
-      new THREE.Vector2(0.45, 0),
-      new THREE.Vector2(0.32, 0.2),
-      new THREE.Vector2(0.22, 0.55),
-      new THREE.Vector2(0.28, 1.05),
-      new THREE.Vector2(0.18, 1.45),
-      new THREE.Vector2(0.36, 1.78),
-    ];
-    const pedestal = new THREE.Mesh(new THREE.LatheGeometry(pedPts, 24), darkOakMat);
+    const pedGeo = new THREE.LatheGeometry(
+      [
+        new THREE.Vector2(0.45, 0),
+        new THREE.Vector2(0.32, 0.2),
+        new THREE.Vector2(0.22, 0.55),
+        new THREE.Vector2(0.28, 1.05),
+        new THREE.Vector2(0.18, 1.45),
+        new THREE.Vector2(0.36, 1.78),
+      ],
+      18
+    );
+    const pedestal = new THREE.Mesh(pedGeo, darkOakMat);
     pedestal.position.y = -2.0;
     pedestal.castShadow = true;
     tableGroup.add(pedestal);
 
-    // 4 Cast-iron arched feet
+    const footGeo = new THREE.BoxGeometry(0.16, 0.14, 1.15);
     for (let i = 0; i < 4; i++) {
       const a = (i / 4) * Math.PI * 2 + Math.PI / 4;
-      const foot = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.14, 1.15), castIronMat);
+      const foot = new THREE.Mesh(footGeo, castIronMat);
       foot.position.set(Math.cos(a) * 0.52, -1.93, Math.sin(a) * 0.52);
       foot.rotation.y = -a + Math.PI / 2;
       tableGroup.add(foot);
     }
 
-    // Center decorative brass compass medallion (offset +0.012 above Y=0 to prevent Z-fighting)
-    const centerCoaster = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.72, 0.76, 0.024, 36),
-      new THREE.MeshStandardMaterial({
-        color: 0x221610,
-        roughness: 0.45,
-        metalness: 0.25,
-      })
-    );
+    const coasterGeo = new THREE.CylinderGeometry(0.72, 0.76, 0.024, 28);
+    const coasterMat = new THREE.MeshStandardMaterial({
+      color: 0x221610,
+      roughness: 0.45,
+      metalness: 0.25,
+    });
+    const centerCoaster = new THREE.Mesh(coasterGeo, coasterMat);
     centerCoaster.position.y = 0.012;
     centerCoaster.receiveShadow = true;
     tableGroup.add(centerCoaster);
 
-    const coasterRing = new THREE.Mesh(new THREE.TorusGeometry(0.74, 0.018, 10, 48), brassMat);
+    const coasterRingGeo = new THREE.TorusGeometry(0.74, 0.018, 8, 36);
+    const coasterRing = new THREE.Mesh(coasterRingGeo, brassMat);
     coasterRing.rotation.x = Math.PI / 2;
     coasterRing.position.y = 0.025;
     tableGroup.add(coasterRing);
-
     scene.add(tableGroup);
 
     // ── Composite Hero Model 2: Overhead Brass Pendant Lamp ──
     const lampGroup = new THREE.Group();
-    const cord = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 4.0, 8), castIronMat);
+    const cordGeo = new THREE.CylinderGeometry(0.018, 0.018, 4.0, 6);
+    const cord = new THREE.Mesh(cordGeo, castIronMat);
     cord.position.y = 7.4;
     lampGroup.add(cord);
 
-    const shadePts = [
-      new THREE.Vector2(0.12, 0.55),
-      new THREE.Vector2(0.32, 0.42),
-      new THREE.Vector2(0.68, 0.12),
-      new THREE.Vector2(0.84, 0),
-    ];
-    const shadeMat = new THREE.MeshPhysicalMaterial({
+    const shadeGeo = new THREE.LatheGeometry(
+      [
+        new THREE.Vector2(0.12, 0.55),
+        new THREE.Vector2(0.32, 0.42),
+        new THREE.Vector2(0.68, 0.12),
+        new THREE.Vector2(0.84, 0),
+      ],
+      24
+    );
+    const shadeMat = new THREE.MeshStandardMaterial({
       color: 0xb87e3a,
-      metalness: 0.88,
-      roughness: 0.26,
+      metalness: 0.85,
+      roughness: 0.28,
       side: THREE.DoubleSide,
     });
-    const lampShade = new THREE.Mesh(new THREE.LatheGeometry(shadePts, 32), shadeMat);
+    const lampShade = new THREE.Mesh(shadeGeo, shadeMat);
     lampShade.position.y = 5.05;
     lampGroup.add(lampShade);
 
-    const bulbMesh = new THREE.Mesh(
-      new THREE.SphereGeometry(0.16, 16, 16),
-      new THREE.MeshBasicMaterial({ color: 0xffe4b5 })
-    );
+    const bulbGeo = new THREE.SphereGeometry(0.16, 12, 12);
+    const bulbMat = new THREE.MeshBasicMaterial({ color: 0xffe4b5 });
+    const bulbMesh = new THREE.Mesh(bulbGeo, bulbMat);
     bulbMesh.position.y = 5.22;
     lampGroup.add(bulbMesh);
     scene.add(lampGroup);
 
-    // ── Composite Hero Model 3: Center Café Lantern & Phase Core ──
+    // ── Composite Hero Model 3: Interactive Center Café Lantern & Phase Core ──
     const lanternGroup = new THREE.Group();
-    const lanternBase = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.28, 0.07, 24), brassMat);
+    const lanternBaseGeo = new THREE.CylinderGeometry(0.24, 0.28, 0.07, 20);
+    const lanternBase = new THREE.Mesh(lanternBaseGeo, brassMat);
     lanternBase.position.y = 0.055;
     lanternGroup.add(lanternBase);
 
-    // Inner glowing ember / crystal core
     const coreMat = new THREE.MeshStandardMaterial({
       color: 0xd98a36,
       emissive: 0xd98a36,
@@ -636,34 +678,41 @@ export const CafeArena3D: React.FC<CafeArena3DProps> = (props) => {
       roughness: 0.2,
       metalness: 0.1,
     });
-    const coreCrystal = new THREE.Mesh(new THREE.OctahedronGeometry(0.16, 1), coreMat);
+    const coreGeo = new THREE.OctahedronGeometry(0.16, 1);
+    const coreCrystal = new THREE.Mesh(coreGeo, coreMat);
     coreCrystal.position.y = 0.34;
     lanternGroup.add(coreCrystal);
 
-    // Glass lantern chimney (depthWrite: false, explicit renderOrder)
-    const glassMat = new THREE.MeshPhysicalMaterial({
+    const glassGeo = new THREE.CylinderGeometry(0.2, 0.22, 0.52, 20, 1, true);
+    const glassMat = new THREE.MeshStandardMaterial({
       color: 0xfff3df,
-      roughness: 0.08,
-      metalness: 0.0,
+      roughness: 0.12,
+      metalness: 0.1,
       transparent: true,
-      opacity: isSoftwareGl ? 0.28 : 0.35,
+      opacity: isSoftwareGl ? 0.28 : 0.34,
       depthWrite: false,
-      clearcoat: 1.0,
     });
-    const glassChimney = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.2, 0.22, 0.52, 24, 1, true),
-      glassMat
-    );
+    const glassChimney = new THREE.Mesh(glassGeo, glassMat);
     glassChimney.position.y = 0.34;
     glassChimney.renderOrder = 3;
     lanternGroup.add(glassChimney);
 
-    const lanternCap = new THREE.Mesh(new THREE.TorusGeometry(0.2, 0.015, 8, 24), brassMat);
+    const lanternCapGeo = new THREE.TorusGeometry(0.2, 0.015, 8, 20);
+    const lanternCap = new THREE.Mesh(lanternCapGeo, brassMat);
     lanternCap.rotation.x = Math.PI / 2;
     lanternCap.position.y = 0.6;
     lanternGroup.add(lanternCap);
 
-    // Orbital countdown progress ring around centerpiece
+    // Invisible click proxy for Center Lantern (Layer 1)
+    const lanternProxyGeo = new THREE.CylinderGeometry(0.5, 0.5, 0.9, 10);
+    const lanternProxy = new THREE.Mesh(lanternProxyGeo, invisibleProxyMat);
+    lanternProxy.position.y = 0.42;
+    lanternProxy.layers.set(1);
+    lanternProxy.userData = { kind: 'lantern' };
+    lanternGroup.add(lanternProxy);
+
+    // Countdown orbital ring
+    const countdownRingGeo = new THREE.TorusGeometry(0.88, 0.025, 8, 48);
     const countdownRingMat = new THREE.MeshStandardMaterial({
       color: 0xe64c3c,
       emissive: 0xe64c3c,
@@ -673,27 +722,37 @@ export const CafeArena3D: React.FC<CafeArena3DProps> = (props) => {
       transparent: true,
       opacity: 0,
     });
-    const countdownRing = new THREE.Mesh(
-      new THREE.TorusGeometry(0.88, 0.025, 10, 64),
-      countdownRingMat
-    );
+    const countdownRing = new THREE.Mesh(countdownRingGeo, countdownRingMat);
     countdownRing.rotation.x = Math.PI / 2;
     countdownRing.position.y = 0.05;
     lanternGroup.add(countdownRing);
 
+    // Combo / Victory Shockwave Ring across the tabletop
+    const shockGeo = new THREE.TorusGeometry(0.8, 0.032, 8, 48);
+    const shockMat = new THREE.MeshBasicMaterial({
+      color: 0xf4c553,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+    });
+    const shockRing = new THREE.Mesh(shockGeo, shockMat);
+    shockRing.rotation.x = Math.PI / 2;
+    shockRing.position.y = 0.07;
+    shockRing.visible = false;
+    lanternGroup.add(shockRing);
     scene.add(lanternGroup);
 
-    // ── Ambient Warm Café Dust Motes (InstancedMesh) ──
-    const moteCount = 48;
-    const moteGeo = new THREE.SphereGeometry(0.024, 6, 6);
+    // ── Ambient Warm Café Dust Motes (InstancedMesh, scaled by quality tier) ──
+    const maxMotes = 36;
+    const moteGeo = new THREE.SphereGeometry(0.024, 5, 5);
     const moteMat = new THREE.MeshBasicMaterial({
       color: 0xffd599,
       transparent: true,
-      opacity: 0.55,
+      opacity: 0.52,
     });
-    const motes = new THREE.InstancedMesh(moteGeo, moteMat, moteCount);
+    const motes = new THREE.InstancedMesh(moteGeo, moteMat, maxMotes);
     motes.frustumCulled = false;
-    const moteSeeds = Array.from({ length: moteCount }, () => ({
+    const moteSeeds = Array.from({ length: maxMotes }, () => ({
       radius: 0.5 + Math.random() * 4.2,
       angle: Math.random() * Math.PI * 2,
       height: 0.3 + Math.random() * 4.4,
@@ -703,14 +762,15 @@ export const CafeArena3D: React.FC<CafeArena3DProps> = (props) => {
     }));
     scene.add(motes);
 
-    // ── Dynamic Seats, Contact Energy Arc, & Floating Reactions ──
+    // ── Dynamic Seats, Contact Arc, & Floating Reactions ──
     const seatsLayer = new THREE.Group();
     scene.add(seatsLayer);
     const seatMap = new Map<string, SeatVisual>();
+    const clickableProxies: THREE.Object3D[] = [lanternProxy];
 
     let arcMesh: THREE.Mesh | null = null;
     let arcSignature = '';
-    const arcSparkGeo = new THREE.SphereGeometry(0.055, 10, 10);
+    const arcSparkGeo = new THREE.SphereGeometry(0.055, 8, 8);
     const arcSparkMat = new THREE.MeshBasicMaterial({ color: 0xffe49e });
     const arcSpark = new THREE.Mesh(arcSparkGeo, arcSparkMat);
     arcSpark.visible = false;
@@ -719,33 +779,133 @@ export const CafeArena3D: React.FC<CafeArena3DProps> = (props) => {
 
     const activeReactions: FloatingReactionItem[] = [];
 
+    // ── Adaptive Quality Tier Manager ──
+    let activeTier: ActiveGraphicsTier = isSoftwareGl
+      ? 'turbo'
+      : propsRef.current.graphicsPreference === 'turbo'
+        ? 'turbo'
+        : isMobile
+          ? 'balanced'
+          : 'high';
+    let activeMoteCount = maxMotes;
+    let showSteam = true;
+
+    function applyGraphicsTier(tier: ActiveGraphicsTier) {
+      activeTier = tier;
+      const dpr = window.devicePixelRatio || 1;
+      if (isSoftwareGl || tier === 'turbo') {
+        renderer.setPixelRatio(1);
+        renderer.shadowMap.enabled = false;
+        keySpot.castShadow = false;
+        motes.visible = false;
+        activeMoteCount = 0;
+        showSteam = false;
+      } else if (tier === 'balanced') {
+        renderer.setPixelRatio(Math.min(dpr, 1.25));
+        renderer.shadowMap.enabled = true;
+        keySpot.castShadow = true;
+        if (keySpot.shadow.mapSize.x !== 512) {
+          keySpot.shadow.mapSize.set(512, 512);
+          keySpot.shadow.map?.dispose();
+          keySpot.shadow.map = null;
+        }
+        motes.visible = true;
+        activeMoteCount = 18;
+        motes.count = activeMoteCount;
+        showSteam = true;
+      } else {
+        renderer.setPixelRatio(Math.min(dpr, 1.65));
+        renderer.shadowMap.enabled = true;
+        keySpot.castShadow = true;
+        if (keySpot.shadow.mapSize.x !== 1024) {
+          keySpot.shadow.mapSize.set(1024, 1024);
+          keySpot.shadow.map?.dispose();
+          keySpot.shadow.map = null;
+        }
+        motes.visible = true;
+        activeMoteCount = maxMotes;
+        motes.count = activeMoteCount;
+        showSteam = true;
+      }
+      for (const visual of seatMap.values()) {
+        visual.steamMesh.visible = showSteam;
+      }
+      renderer.shadowMap.needsUpdate = true;
+      propsRef.current.onActiveTierChange?.(tier);
+    }
+
+    applyGraphicsTier(activeTier);
+
+    function buildPooledCup(cupMat: THREE.Material): THREE.Group {
+      const group = new THREE.Group();
+      const saucer = new THREE.Mesh(saucerGeo, sharedCeramicMat);
+      saucer.receiveShadow = true;
+      group.add(saucer);
+
+      const cup = new THREE.Mesh(cupBodyGeo, cupMat);
+      cup.castShadow = true;
+      cup.receiveShadow = true;
+      group.add(cup);
+
+      const handle = new THREE.Mesh(cupHandleGeo, cupMat);
+      handle.position.set(0.15, 0.12, 0);
+      handle.rotation.z = -Math.PI * 0.55;
+      group.add(handle);
+
+      const crema = new THREE.Mesh(cremaGeo, sharedCremaMat);
+      crema.rotation.x = -Math.PI / 2;
+      crema.position.y = 0.175;
+      group.add(crema);
+
+      const rim = new THREE.Mesh(cupRimGeo, brassMat);
+      rim.rotation.x = Math.PI / 2;
+      rim.position.y = 0.198;
+      group.add(rim);
+      return group;
+    }
+
+    function buildPooledCrown(): THREE.Group {
+      const crown = new THREE.Group();
+      const baseRing = new THREE.Mesh(crownRingGeo, brassMat);
+      baseRing.rotation.x = Math.PI / 2;
+      crown.add(baseRing);
+      for (let i = 0; i < 5; i++) {
+        const a = (i / 5) * Math.PI * 2;
+        const spike = new THREE.Mesh(crownSpikeGeo, brassMat);
+        spike.position.set(Math.cos(a) * 0.155, 0.075, Math.sin(a) * 0.155);
+        crown.add(spike);
+      }
+      return crown;
+    }
+
+    function disposeSeatVisual(visual: SeatVisual) {
+      seatsLayer.remove(visual.group);
+      const idx = clickableProxies.indexOf(visual.hitProxy);
+      if (idx >= 0) clickableProxies.splice(idx, 1);
+      visual.badgeTexture.dispose();
+      visual.badgeMat.dispose();
+      visual.ringMat.dispose();
+      visual.cupMat.dispose();
+      visual.steamMat.dispose();
+    }
+
     function syncSeats(currentProps: CafeArena3DProps) {
       const displayPlayers: PlayerState[] =
         currentProps.isLobbyPreview && currentProps.players.length === 0
-          ? [
-              { id: 'demo1', name: 'سارا', avatar: '☕', color: '#D98A36', score: 140, roundScore: 0, contactsCount: 0, disconnectsCount: 0, disconnected: false, inVoice: false, muted: false },
-              { id: 'demo2', name: 'آرش', avatar: '🦊', color: '#2EA87E', score: 110, roundScore: 0, contactsCount: 0, disconnectsCount: 0, disconnected: false, inVoice: false, muted: false },
-              { id: 'demo3', name: 'نیلوفر', avatar: '🌙', color: '#E06D53', score: 95, roundScore: 0, contactsCount: 0, disconnectsCount: 0, disconnected: false, inVoice: false, muted: false },
-              { id: 'demo4', name: 'کیان', avatar: '🦉', color: '#5B9BD5', score: 80, roundScore: 0, contactsCount: 0, disconnectsCount: 0, disconnected: false, inVoice: false, muted: false },
-            ]
+          ? DEMO_PLAYERS
           : currentProps.players;
 
       const activeIds = new Set(displayPlayers.map((p) => p.id));
 
-      // Remove departed seats
       for (const [id, visual] of seatMap.entries()) {
         if (!activeIds.has(id)) {
-          seatsLayer.remove(visual.group);
-          visual.badgeTexture.dispose();
-          visual.ringMat.dispose();
+          disposeSeatVisual(visual);
           seatMap.delete(id);
         }
       }
 
       const count = Math.max(1, displayPlayers.length);
       const seatRadius = 2.28;
-
-      // Keep local player centered at the front (+Z)
       const myIdx = currentProps.myPlayerId
         ? displayPlayers.findIndex((p) => p.id === currentProps.myPlayerId)
         : -1;
@@ -760,22 +920,19 @@ export const CafeArena3D: React.FC<CafeArena3DProps> = (props) => {
           currentProps.hostId === player.id || (currentProps.isLobbyPreview && idx === 0)
         );
         const isMe = currentProps.myPlayerId === player.id;
-        const sig = `${player.name}|${player.avatar}|${player.color}|${player.score}|${isHost}|${isMe}|${player.disconnected}`;
+        const isBot = Boolean(player.isBot);
+        const streak = player.streak || 0;
+        const sig = `${player.name}|${player.avatar}|${player.color}|${player.score}|${streak}|${isHost}|${isMe}|${isBot}|${player.disconnected}`;
 
         let visual = seatMap.get(player.id);
         if (!visual) {
           const group = new THREE.Group();
 
-          // Seat wooden coaster base
-          const seatPad = new THREE.Mesh(
-            new THREE.CylinderGeometry(0.42, 0.45, 0.04, 24),
-            darkOakMat
-          );
+          const seatPad = new THREE.Mesh(seatPadGeo, darkOakMat);
           seatPad.position.y = 0.02;
           seatPad.receiveShadow = true;
           group.add(seatPad);
 
-          // Luminous status / voice ring around seat
           const ringMat = new THREE.MeshStandardMaterial({
             color: player.color,
             emissive: player.color,
@@ -783,44 +940,46 @@ export const CafeArena3D: React.FC<CafeArena3DProps> = (props) => {
             roughness: 0.3,
             metalness: 0.4,
           });
-          const ringMesh = new THREE.Mesh(new THREE.TorusGeometry(0.45, 0.024, 10, 32), ringMat);
+          const ringMesh = new THREE.Mesh(seatRingGeo, ringMat);
           ringMesh.rotation.x = Math.PI / 2;
           ringMesh.position.y = 0.04;
           group.add(ringMesh);
 
-          // Composite ceramic espresso cup placed slightly to the side
-          const cup = buildCoffeeCupGroup(player.color, brassMat);
+          const cupMat = new THREE.MeshStandardMaterial({
+            color: player.color,
+            roughness: 0.34,
+            metalness: 0.08,
+          });
+          const cup = buildPooledCup(cupMat);
           cup.position.set(0.18, 0.04, -0.08);
           group.add(cup);
 
-          // Rising warm coffee steam wisp
-          const steamMesh = new THREE.Mesh(
-            new THREE.CylinderGeometry(0.03, 0.07, 0.28, 8, 1, true),
-            new THREE.MeshBasicMaterial({
-              color: 0xffe9d2,
-              transparent: true,
-              opacity: 0.18,
-              depthWrite: false,
-              side: THREE.DoubleSide,
-            })
-          );
-          steamMesh.position.set(0.18, 0.36, -0.08);
+          const steamMat = new THREE.MeshBasicMaterial({
+            color: 0xffe9d2,
+            transparent: true,
+            opacity: 0.16,
+            depthWrite: false,
+            side: THREE.DoubleSide,
+          });
+          const steamMesh = new THREE.Mesh(steamGeo, steamMat);
+          steamMesh.position.set(0.18, 0.35, -0.08);
+          steamMesh.visible = showSteam;
           group.add(steamMesh);
 
-          // Brass Host Crown
-          const crownGroup = buildCrownGroup(brassMat);
+          const crownGroup = buildPooledCrown();
           crownGroup.position.set(0, 1.48, 0);
           crownGroup.visible = isHost;
           group.add(crownGroup);
 
-          // Floating crisp Persian avatar & name badge
           const badgeTexture = createPlayerBadgeTexture(
             player.name,
             player.avatar,
             player.color,
             player.score,
+            streak,
             isHost,
             isMe,
+            isBot,
             player.disconnected
           );
           const badgeMat = new THREE.SpriteMaterial({
@@ -829,9 +988,17 @@ export const CafeArena3D: React.FC<CafeArena3DProps> = (props) => {
             depthTest: true,
           });
           const badgeSprite = new THREE.Sprite(badgeMat);
-          badgeSprite.scale.set(1.5, 0.825, 1);
+          badgeSprite.scale.set(1.5, 0.83, 1);
           badgeSprite.position.set(0, 0.92, 0);
           group.add(badgeSprite);
+
+          // Invisible fast raycast collision cylinder on Layer 1
+          const hitProxy = new THREE.Mesh(seatHitProxyGeo, invisibleProxyMat);
+          hitProxy.position.y = 0.72;
+          hitProxy.layers.set(1);
+          hitProxy.userData = { kind: 'seat', playerId: player.id };
+          group.add(hitProxy);
+          clickableProxies.push(hitProxy);
 
           group.position.set(x, 0, z);
           seatsLayer.add(group);
@@ -840,10 +1007,14 @@ export const CafeArena3D: React.FC<CafeArena3DProps> = (props) => {
             group,
             ringMesh,
             ringMat,
+            cupMat,
+            steamMesh,
+            steamMat,
             crownGroup,
             badgeSprite,
+            badgeMat,
             badgeTexture,
-            steamMesh,
+            hitProxy,
             angle,
             basePos: new THREE.Vector3(x, 0, z),
             signature: sig,
@@ -862,15 +1033,18 @@ export const CafeArena3D: React.FC<CafeArena3DProps> = (props) => {
               player.avatar,
               player.color,
               player.score,
+              streak,
               isHost,
               isMe,
+              isBot,
               player.disconnected
             );
-            (visual.badgeSprite.material as THREE.SpriteMaterial).map = freshTex;
-            (visual.badgeSprite.material as THREE.SpriteMaterial).needsUpdate = true;
+            visual.badgeMat.map = freshTex;
+            visual.badgeMat.needsUpdate = true;
             visual.badgeTexture = freshTex;
             visual.ringMat.color.set(player.color);
             visual.ringMat.emissive.set(player.color);
+            visual.cupMat.color.set(player.color);
           }
         }
       });
@@ -906,7 +1080,7 @@ export const CafeArena3D: React.FC<CafeArena3DProps> = (props) => {
       const curve = new THREE.CatmullRomCurve3([p1, mid, p3]);
       activeArcCurve = curve;
 
-      const tubeGeo = new THREE.TubeGeometry(curve, 36, 0.036, 8, false);
+      const tubeGeo = new THREE.TubeGeometry(curve, 28, 0.036, 7, false);
       const tubeMat = new THREE.MeshStandardMaterial({
         color: 0x3be0a4,
         emissive: 0x2ea87e,
@@ -924,15 +1098,18 @@ export const CafeArena3D: React.FC<CafeArena3DProps> = (props) => {
     function spawnQueuedReactions() {
       while (reactionQueueRef.current.length > 0) {
         const r = reactionQueueRef.current.shift()!;
-        const seat = seatMap.get(r.playerId);
-        const startPos = seat
-          ? seat.basePos.clone().add(new THREE.Vector3(0, 1.15, 0))
+        const senderSeat = seatMap.get(r.playerId);
+        const targetSeat = r.targetPlayerId ? seatMap.get(r.targetPlayerId) : undefined;
+        const startPos = senderSeat
+          ? senderSeat.basePos.clone().add(new THREE.Vector3(0, 1.15, 0))
           : new THREE.Vector3((Math.random() - 0.5) * 2.5, 1.0, (Math.random() - 0.5) * 2.5);
-        const endPos = new THREE.Vector3(
-          (Math.random() - 0.5) * 0.9,
-          2.1 + Math.random() * 0.6,
-          (Math.random() - 0.5) * 0.9
-        );
+        const endPos = targetSeat
+          ? targetSeat.basePos.clone().add(new THREE.Vector3(0, 1.35, 0))
+          : new THREE.Vector3(
+              (Math.random() - 0.5) * 0.9,
+              2.1 + Math.random() * 0.55,
+              (Math.random() - 0.5) * 0.9
+            );
 
         const tex = createReactionTexture(r.emoji, r.color);
         const sprite = new THREE.Sprite(
@@ -952,17 +1129,74 @@ export const CafeArena3D: React.FC<CafeArena3DProps> = (props) => {
           startPos,
           endPos,
           elapsed: 0,
-          duration: 1.9,
+          duration: 1.75,
         });
       }
     }
 
-    // Pre-warm shaders once on GPUs
+    // ── High-Performance Layer-1 Raycasting (Click Seats & Center Lantern) ──
+    const raycaster = new THREE.Raycaster();
+    raycaster.layers.set(1);
+    let pointerDownX = 0;
+    let pointerDownY = 0;
+    let lastHoverCheck = 0;
+
+    const updatePointerNdc = (clientX: number, clientY: number) => {
+      const rect = renderer.domElement.getBoundingClientRect();
+      _pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+      _pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+    };
+
+    const onPointerDown = (e: PointerEvent) => {
+      pointerDownX = e.clientX;
+      pointerDownY = e.clientY;
+    };
+
+    const onPointerUp = (e: PointerEvent) => {
+      if (propsRef.current.isLobbyPreview) return;
+      const dist = Math.hypot(e.clientX - pointerDownX, e.clientY - pointerDownY);
+      if (dist > 8) return; // Dragged camera -> ignore click
+
+      updatePointerNdc(e.clientX, e.clientY);
+      raycaster.setFromCamera(_pointer, camera);
+      const hits = raycaster.intersectObjects(clickableProxies, false);
+      if (hits.length > 0) {
+        const data = hits[0].object.userData as { kind?: string; playerId?: string };
+        if (data.kind === 'seat' && data.playerId) {
+          propsRef.current.onSelectPlayer?.(data.playerId);
+          return;
+        }
+        if (data.kind === 'lantern') {
+          shockwaveRef.current = { active: true, elapsed: 0, color: 0xf0a94f };
+          cameraGoalRef.current.userOverrode = false;
+          propsRef.current.onSelectPlayer?.(null);
+          propsRef.current.onLanternClick?.();
+          return;
+        }
+      } else if (propsRef.current.selectedPlayerId) {
+        propsRef.current.onSelectPlayer?.(null);
+      }
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      if (isMobile || propsRef.current.isLobbyPreview) return;
+      const now = performance.now();
+      if (now - lastHoverCheck < 70) return;
+      lastHoverCheck = now;
+      updatePointerNdc(e.clientX, e.clientY);
+      raycaster.setFromCamera(_pointer, camera);
+      const hits = raycaster.intersectObjects(clickableProxies, false);
+      renderer.domElement.style.cursor = hits.length > 0 ? 'pointer' : 'grab';
+    };
+
+    renderer.domElement.addEventListener('pointerdown', onPointerDown);
+    renderer.domElement.addEventListener('pointerup', onPointerUp);
+    renderer.domElement.addEventListener('pointermove', onPointerMove);
+
     if (!isSoftwareGl) {
       renderer.compile(scene, camera);
     }
 
-    // Resize observer
     const onResize = () => {
       if (!container) return;
       const w = container.clientWidth || window.innerWidth;
@@ -974,18 +1208,21 @@ export const CafeArena3D: React.FC<CafeArena3DProps> = (props) => {
     const resizeObs = new ResizeObserver(onResize);
     resizeObs.observe(container);
 
-    // Animation loop with software WebGL fence pacing
+    // ── Smart Animation Loop + Adaptive FPS Governor + Tab Visibility Pause ──
     const clock = new THREE.Clock();
     let frameId = 0;
     let disposed = false;
+    let paused = document.hidden;
+    let fpsFrames = 0;
+    let fpsAccum = 0;
 
     function afterDraw(cb: () => void) {
-      if (disposed) return;
+      if (disposed || paused) return;
       const gl = renderer.getContext() as WebGL2RenderingContext;
       const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
       gl.flush();
       const poll = () => {
-        if (disposed) {
+        if (disposed || paused) {
           if (sync) gl.deleteSync(sync);
           return;
         }
@@ -1000,80 +1237,191 @@ export const CafeArena3D: React.FC<CafeArena3DProps> = (props) => {
       frameId = window.setTimeout(poll, 6);
     }
 
+    function computeSmartDirectorTarget(cur: CafeArena3DProps) {
+      if (cur.selectedPlayerId) {
+        const seat = seatMap.get(cur.selectedPlayerId);
+        if (seat) {
+          _vecD.copy(seat.basePos).normalize();
+          _vecA.set(seat.basePos.x + _vecD.x * 2.75, 3.1, seat.basePos.z + _vecD.z * 2.75);
+          _vecB.set(seat.basePos.x * 0.65, 0.72, seat.basePos.z * 0.65);
+          return true;
+        }
+      }
+      if (cur.phase === 'countdown' && cur.clueAuthorId && cur.connectedPlayerId) {
+        const a = seatMap.get(cur.clueAuthorId);
+        const b = seatMap.get(cur.connectedPlayerId);
+        if (a && b) {
+          _vecB.addVectors(a.basePos, b.basePos).multiplyScalar(0.35);
+          _vecB.y = 0.85;
+          _vecA.set(_vecB.x * 1.4, 4.15, 5.9);
+          return true;
+        }
+      }
+      if (cur.phase === 'clue' && cur.clueAuthorId) {
+        const authorSeat = seatMap.get(cur.clueAuthorId);
+        if (authorSeat) {
+          _vecA.set(authorSeat.basePos.x * 0.75, 4.55, 6.45);
+          _vecB.set(authorSeat.basePos.x * 0.35, 0.65, authorSeat.basePos.z * 0.35);
+          return true;
+        }
+      }
+      _vecA.set(...CAMERA_TARGETS.overview.pos);
+      _vecB.set(...CAMERA_TARGETS.overview.target);
+      return true;
+    }
+
     function tick() {
-      if (disposed) return;
-      const dt = Math.min(clock.getDelta(), 0.08);
+      if (disposed || paused) return;
+      const rawDt = clock.getDelta();
+      const dt = Math.min(rawDt, 0.08);
       const t = clock.getElapsedTime();
       const cur = propsRef.current;
 
-      syncSeats(cur);
-      syncContactArc(cur);
-      spawnQueuedReactions();
+      // Apply user graphics preference immediately if toggled
+      if (tierDirtyRef.current) {
+        tierDirtyRef.current = false;
+        if (cur.graphicsPreference === 'turbo') {
+          applyGraphicsTier('turbo');
+        } else if (!isSoftwareGl) {
+          applyGraphicsTier(isMobile ? 'balanced' : 'high');
+        }
+        fpsFrames = 0;
+        fpsAccum = 0;
+      }
 
-      // Gentle ambient camera sway in lobby preview mode
+      // Adaptive FPS Governor (steps down smoothly if mobile/GPU struggles in Auto mode)
+      if (!isSoftwareGl && cur.graphicsPreference === 'auto' && activeTier !== 'turbo' && rawDt > 0 && rawDt < 0.25) {
+        fpsFrames += 1;
+        fpsAccum += rawDt;
+        if (fpsAccum >= 2.5) {
+          const avgFps = fpsFrames / fpsAccum;
+          if (avgFps < 40 && activeTier === 'high') {
+            applyGraphicsTier('balanced');
+          } else if (avgFps < 28 && activeTier === 'balanced') {
+            applyGraphicsTier('turbo');
+          }
+          fpsFrames = 0;
+          fpsAccum = 0;
+        }
+      }
+
+      // Event-driven dirty sync (zero allocations on normal frames!)
+      if (seatsDirtyRef.current) {
+        seatsDirtyRef.current = false;
+        syncSeats(cur);
+      }
+      if (arcDirtyRef.current) {
+        arcDirtyRef.current = false;
+        syncContactArc(cur);
+      }
+      if (reactionQueueRef.current.length > 0) {
+        spawnQueuedReactions();
+      }
+
+      // Camera choreography (Lobby sway / Smart Auto Director / Manual Presets)
       if (cur.isLobbyPreview) {
-        const orbitAngle = t * 0.14;
+        const orbitAngle = t * 0.13;
         camera.position.x = THREE.MathUtils.damp(camera.position.x, Math.sin(orbitAngle) * 6.8, 2.2, dt);
         camera.position.z = THREE.MathUtils.damp(camera.position.z, Math.cos(orbitAngle) * 6.8, 2.2, dt);
         camera.position.y = THREE.MathUtils.damp(camera.position.y, 4.4, 2.2, dt);
         controls.target.set(0, 0.55, 0);
-      } else if (presetTransitionRef.current.active) {
-        const cfg = CAMERA_TARGETS[presetTransitionRef.current.preset];
-        _vecA.set(...cfg.pos);
-        _vecB.set(...cfg.target);
-        camera.position.x = THREE.MathUtils.damp(camera.position.x, _vecA.x, 4.5, dt);
-        camera.position.y = THREE.MathUtils.damp(camera.position.y, _vecA.y, 4.5, dt);
-        camera.position.z = THREE.MathUtils.damp(camera.position.z, _vecA.z, 4.5, dt);
-        controls.target.x = THREE.MathUtils.damp(controls.target.x, _vecB.x, 4.5, dt);
-        controls.target.y = THREE.MathUtils.damp(controls.target.y, _vecB.y, 4.5, dt);
-        controls.target.z = THREE.MathUtils.damp(controls.target.z, _vecB.z, 4.5, dt);
-        if (camera.position.distanceTo(_vecA) < 0.04) {
-          presetTransitionRef.current.active = false;
+      } else if (cur.cameraPreset === 'auto' && !cameraGoalRef.current.userOverrode) {
+        if (computeSmartDirectorTarget(cur)) {
+          camera.position.x = THREE.MathUtils.damp(camera.position.x, _vecA.x, 3.4, dt);
+          camera.position.y = THREE.MathUtils.damp(camera.position.y, _vecA.y, 3.4, dt);
+          camera.position.z = THREE.MathUtils.damp(camera.position.z, _vecA.z, 3.4, dt);
+          controls.target.x = THREE.MathUtils.damp(controls.target.x, _vecB.x, 3.6, dt);
+          controls.target.y = THREE.MathUtils.damp(controls.target.y, _vecB.y, 3.6, dt);
+          controls.target.z = THREE.MathUtils.damp(controls.target.z, _vecB.z, 3.6, dt);
+        }
+      } else if (cameraGoalRef.current.active) {
+        const gPos = cameraGoalRef.current.pos;
+        const gTarget = cameraGoalRef.current.target;
+        camera.position.x = THREE.MathUtils.damp(camera.position.x, gPos.x, 4.5, dt);
+        camera.position.y = THREE.MathUtils.damp(camera.position.y, gPos.y, 4.5, dt);
+        camera.position.z = THREE.MathUtils.damp(camera.position.z, gPos.z, 4.5, dt);
+        controls.target.x = THREE.MathUtils.damp(controls.target.x, gTarget.x, 4.5, dt);
+        controls.target.y = THREE.MathUtils.damp(controls.target.y, gTarget.y, 4.5, dt);
+        controls.target.z = THREE.MathUtils.damp(controls.target.z, gTarget.z, 4.5, dt);
+        if (camera.position.distanceTo(gPos) < 0.04) {
+          cameraGoalRef.current.active = false;
         }
       }
 
       controls.update();
 
-      // Animate centerpiece crystal & warm candle flicker
+      // Animate centerpiece crystal & lantern light
       const targetHex = PHASE_COLORS[cur.phase] ?? PHASE_COLORS.setup;
       _colorTmp.setHex(targetHex);
       coreMat.color.lerp(_colorTmp, Math.min(1, dt * 4));
       coreMat.emissive.lerp(_colorTmp, Math.min(1, dt * 4));
       coreCrystal.rotation.y += dt * (cur.phase === 'countdown' ? 2.4 : 0.65);
-      coreCrystal.position.y = 0.34 + Math.sin(t * 2.1) * 0.035;
+      coreCrystal.position.y = 0.34 + Math.sin(t * 2.1) * 0.032;
 
-      const flicker = Math.sin(t * 7.3) * 0.32 + Math.cos(t * 11.1) * 0.18;
-      lanternLight.intensity = (cur.phase === 'countdown' ? 9.5 : 6.4) + flicker;
+      const flicker = activeTier === 'turbo' ? 0 : Math.sin(t * 7.3) * 0.28 + Math.cos(t * 11.1) * 0.16;
+      const shockBoost = shockwaveRef.current.active ? 5.5 : 0;
+      lanternLight.intensity = (cur.phase === 'countdown' ? 9.5 : 6.4) + flicker + shockBoost;
       lanternLight.color.lerp(_colorTmp, Math.min(1, dt * 3));
 
-      // Countdown orbital ring scale & opacity
-      const showCountdown = cur.phase === 'countdown';
+      // Zero-React-Churn 60fps Countdown Orbital Ring
+      const showCountdown = cur.phase === 'countdown' && Boolean(cur.countdownEndsAt);
+      let countdownProgress = 0;
+      if (showCountdown && cur.countdownEndsAt) {
+        const remMs = Math.max(0, cur.countdownEndsAt - (Date.now() + cur.clockOffsetMs));
+        countdownProgress = Math.min(1, remMs / Math.max(1000, cur.countdownTotalMs));
+      }
       countdownRingMat.opacity = THREE.MathUtils.damp(
         countdownRingMat.opacity,
         showCountdown ? 0.92 : 0,
         7,
         dt
       );
-      const ringScale = showCountdown ? 0.55 + Math.max(0, cur.countdownProgress) * 0.6 : 0.8;
+      const ringScale = showCountdown ? 0.55 + countdownProgress * 0.6 : 0.8;
       countdownRing.scale.setScalar(THREE.MathUtils.damp(countdownRing.scale.x, ringScale, 8, dt));
 
-      // Animate seats (smooth positioning, voice glow, clue author highlight, steam)
+      // Combo / Victory / Lantern Shockwave Ring animation
+      if (shockwaveRef.current.active) {
+        shockwaveRef.current.elapsed += dt;
+        const p = shockwaveRef.current.elapsed / 1.15;
+        if (p >= 1) {
+          shockwaveRef.current.active = false;
+          shockRing.visible = false;
+          shockMat.opacity = 0;
+        } else {
+          shockRing.visible = true;
+          shockMat.color.setHex(shockwaveRef.current.color);
+          shockRing.scale.setScalar(0.6 + p * 3.1);
+          shockMat.opacity = (1 - p) * 0.85;
+        }
+      }
+
+      // Animate seats (smooth positioning, live voice halo via Ref, selected highlight, steam)
+      const voiceLevels = cur.speakingLevelsRef.current;
       for (const [id, visual] of seatMap.entries()) {
         visual.group.position.x = THREE.MathUtils.damp(visual.group.position.x, visual.basePos.x, 5.5, dt);
         visual.group.position.z = THREE.MathUtils.damp(visual.group.position.z, visual.basePos.z, 5.5, dt);
 
-        const voiceLevel = cur.speakingLevels[id] || 0;
+        const voiceLevel = voiceLevels[id] || 0;
         const isClueAuthor = cur.clueAuthorId === id;
         const isConnector = cur.connectedPlayerId === id;
+        const isSelected = cur.selectedPlayerId === id;
 
-        const targetEmissive = voiceLevel > 0.08 ? 1.8 + voiceLevel * 2.4 : isClueAuthor || isConnector ? 1.8 : 0.45;
+        const targetEmissive =
+          voiceLevel > 0.08
+            ? 1.8 + voiceLevel * 2.4
+            : isSelected
+              ? 2.2
+              : isClueAuthor || isConnector
+                ? 1.75
+                : 0.45;
         visual.ringMat.emissiveIntensity = THREE.MathUtils.damp(
           visual.ringMat.emissiveIntensity,
           targetEmissive,
           8,
           dt
         );
-        const ringPulse = 1 + voiceLevel * 0.18 + (isClueAuthor ? Math.sin(t * 5) * 0.05 : 0);
+        const ringPulse =
+          1 + voiceLevel * 0.16 + (isSelected ? 0.12 : isClueAuthor ? Math.sin(t * 5) * 0.05 : 0);
         visual.ringMesh.scale.set(ringPulse, ringPulse, 1);
 
         if (visual.crownGroup.visible) {
@@ -1081,34 +1429,35 @@ export const CafeArena3D: React.FC<CafeArena3DProps> = (props) => {
           visual.crownGroup.position.y = 1.48 + Math.sin(t * 2.5) * 0.04;
         }
 
-        visual.steamMesh.position.y = 0.34 + ((t * 0.14 + visual.angle) % 0.22);
-        (visual.steamMesh.material as THREE.MeshBasicMaterial).opacity =
-          0.16 * (1 - ((t * 0.14 + visual.angle) % 0.22) / 0.22);
+        if (showSteam) {
+          const cycle = (t * 0.14 + visual.angle) % 0.22;
+          visual.steamMesh.position.y = 0.34 + cycle;
+          visual.steamMat.opacity = 0.16 * (1 - cycle / 0.22);
+        }
       }
 
-      // Animate traveling spark along Contact Energy Arc
       if (activeArcCurve && arcSpark.visible) {
         const u = (t * 0.85) % 1;
         activeArcCurve.getPointAt(u, _vecC);
         arcSpark.position.copy(_vecC);
       }
 
-      // Animate floating dust motes (InstancedMesh)
-      for (let i = 0; i < moteCount; i++) {
-        const s = moteSeeds[i];
-        const a = s.angle + t * s.speed;
-        _dummy.position.set(
-          Math.cos(a) * s.radius,
-          s.height + Math.sin(t * 0.8 + s.phase) * 0.25,
-          Math.sin(a) * s.radius
-        );
-        _dummy.scale.setScalar(s.scale);
-        _dummy.updateMatrix();
-        motes.setMatrixAt(i, _dummy.matrix);
+      if (activeMoteCount > 0 && motes.visible) {
+        for (let i = 0; i < activeMoteCount; i++) {
+          const s = moteSeeds[i];
+          const a = s.angle + t * s.speed;
+          _dummy.position.set(
+            Math.cos(a) * s.radius,
+            s.height + Math.sin(t * 0.8 + s.phase) * 0.25,
+            Math.sin(a) * s.radius
+          );
+          _dummy.scale.setScalar(s.scale);
+          _dummy.updateMatrix();
+          motes.setMatrixAt(i, _dummy.matrix);
+        }
+        motes.instanceMatrix.needsUpdate = true;
       }
-      motes.instanceMatrix.needsUpdate = true;
 
-      // Animate 3D parabolic reactions
       for (let i = activeReactions.length - 1; i >= 0; i--) {
         const item = activeReactions[i];
         item.elapsed += dt;
@@ -1132,20 +1481,35 @@ export const CafeArena3D: React.FC<CafeArena3DProps> = (props) => {
       else frameId = requestAnimationFrame(tick);
     }
 
-    tick();
+    const onVisibilityChange = () => {
+      paused = document.hidden;
+      if (paused) {
+        cancelAnimationFrame(frameId);
+        window.clearTimeout(frameId);
+      } else if (!disposed) {
+        clock.getDelta(); // Flush hidden elapsed gap
+        tick();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    if (!paused) tick();
 
     return () => {
       disposed = true;
       cancelAnimationFrame(frameId);
       window.clearTimeout(frameId);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       resizeObs.disconnect();
       controls.dispose();
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
       renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
+      renderer.domElement.removeEventListener('pointerdown', onPointerDown);
+      renderer.domElement.removeEventListener('pointerup', onPointerUp);
+      renderer.domElement.removeEventListener('pointermove', onPointerMove);
 
       for (const visual of seatMap.values()) {
-        visual.badgeTexture.dispose();
-        visual.ringMat.dispose();
+        disposeSeatVisual(visual);
       }
       seatMap.clear();
 
@@ -1154,6 +1518,26 @@ export const CafeArena3D: React.FC<CafeArena3DProps> = (props) => {
         r.texture.dispose();
       }
       activeReactions.length = 0;
+
+      if (arcMesh) {
+        arcMesh.geometry.dispose();
+        (arcMesh.material as THREE.Material).dispose();
+      }
+
+      // Dispose all pooled geometries, materials, and textures cleanly (Zero GPU leak!)
+      [
+        seatPadGeo, seatRingGeo, saucerGeo, cupBodyGeo, cupHandleGeo, cremaGeo, cupRimGeo,
+        steamGeo, crownRingGeo, crownSpikeGeo, seatHitProxyGeo, floorGeo, tableShadowGeo,
+        sconceGeo, sconceShadeGeo, tableTopGeo, brassRimGeo, apronGeo, pedGeo, footGeo,
+        coasterGeo, coasterRingGeo, cordGeo, shadeGeo, bulbGeo, lanternBaseGeo, coreGeo,
+        glassGeo, lanternCapGeo, lanternProxyGeo, countdownRingGeo, shockGeo, moteGeo, arcSparkGeo,
+      ].forEach((g) => g.dispose());
+
+      [
+        brassMat, darkOakMat, castIronMat, sharedCeramicMat, sharedCremaMat, invisibleProxyMat,
+        floorMat, tableShadowMat, sconceMat, tableTopMat, coasterMat, shadeMat, bulbMat,
+        coreMat, glassMat, countdownRingMat, shockMat, moteMat, arcSparkMat,
+      ].forEach((m) => m.dispose());
 
       walnutTex.dispose();
       parquetTex.dispose();

@@ -73,14 +73,12 @@ class CafeSoundEngine {
   }
 
   contact(): void {
-    // Warm brass bell shimmer
     this.tone(523.25, 0.22, 'triangle', 0.045, 0);
     this.tone(783.99, 0.26, 'sine', 0.045, 0.07);
     this.tone(1046.5, 0.3, 'sine', 0.03, 0.14);
   }
 
   tick(): void {
-    // Subtle café woodblock countdown tick
     this.tone(720, 0.065, 'triangle', 0.038);
   }
 
@@ -94,6 +92,13 @@ class CafeSoundEngine {
     this.tone(880, 0.28, 'sine', 0.045, 0.1);
   }
 
+  combo(multiplier: number): void {
+    const base = multiplier >= 2 ? 659.25 : 587.33;
+    this.tone(base, 0.16, 'triangle', 0.045, 0);
+    this.tone(base * 1.25, 0.2, 'sine', 0.048, 0.08);
+    this.tone(base * 1.5, 0.3, 'sine', 0.042, 0.16);
+  }
+
   fail(): void {
     this.tone(260, 0.26, 'triangle', 0.04, 0);
     this.tone(215, 0.32, 'triangle', 0.035, 0.14);
@@ -102,6 +107,11 @@ class CafeSoundEngine {
   victory(): void {
     const notes = [440, 554.37, 659.25, 880];
     notes.forEach((n, idx) => this.tone(n, 0.28, 'sine', 0.048, idx * 0.11));
+  }
+
+  champion(): void {
+    const notes = [523.25, 659.25, 783.99, 1046.5, 1318.5];
+    notes.forEach((n, idx) => this.tone(n, 0.34, 'triangle', 0.05, idx * 0.1));
   }
 
   reaction(): void {
