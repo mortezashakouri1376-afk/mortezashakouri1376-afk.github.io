@@ -1206,14 +1206,24 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
+    const indexHtml = path.join(distDir, 'index.html');
+
+    // Auto-build once if Render used legacy Build Command (`npm install` without `npm run build`)
+    if (!fs.existsSync(indexHtml)) {
+      console.log('dist/index.html not found in production mode — running Vite build automatically...');
+      const { build } = await import('vite');
+      await build();
+    }
+
     app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      const indexHtml = path.join(distDir, 'index.html');
-      if (fs.existsSync(indexHtml)) {
-        res.sendFile(indexHtml);
-      } else {
-        res.status(404).send('Build not found');
+    app.use((req, res, next) => {
+      if (req.method !== 'GET' || req.path.startsWith('/api/') || req.path === '/ws') {
+        return next();
       }
+      if (fs.existsSync(indexHtml)) {
+        return res.sendFile(indexHtml);
+      }
+      return res.status(404).send('Build not found');
     });
   }
 

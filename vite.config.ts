@@ -10,5 +10,16 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     sourcemap: false,
+    chunkSizeWarningLimit: 750,
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            { name: 'three-vendor', test: /node_modules[\\/]three/ },
+            { name: 'firebase-vendor', test: /node_modules[\\/](@?firebase)/ },
+          ],
+        },
+      },
+    },
   },
 });
