@@ -8,6 +8,7 @@ import {
   type PublicPlayerProfile,
 } from '../lib/firebase';
 import { WORD_CATEGORIES } from '../../shared/types';
+import { calculateLevelFromXp } from '../../shared/progression';
 
 interface LeaderboardViewProps {
   activeSection: 'leaderboard' | 'history';
@@ -134,6 +135,8 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
               <tbody className="divide-y divide-[#F5EDE3]/6">
                 {leaders.map((p, idx) => {
                   const isMe = firebaseUser?.uid === p.uid;
+                  const level = p.level || calculateLevelFromXp(p.xp || 0).level;
+                  const badges = p.badgeCount || 0;
                   return (
                     <tr
                       key={p.uid}
@@ -150,10 +153,16 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
                           >
                             {p.avatar}
                           </span>
-                          <span className="font-semibold text-[#F5EDE3]">
-                            {p.displayName}
-                            {isMe ? ' (شما)' : ''}
-                          </span>
+                          <div className="min-w-0">
+                            <div className="font-semibold text-[#F5EDE3]">
+                              {p.displayName}
+                              {isMe ? ' (شما)' : ''}
+                            </div>
+                            <div className="text-[11px] text-[#A3917E] tabular-nums">
+                              سطح {level}
+                              {badges > 0 ? ` · 🏅 ${badges} مدال` : ''}
+                            </div>
+                          </div>
                         </div>
                       </td>
                       <td className="py-3 text-center font-bold tabular-nums text-[#F0A94F]">

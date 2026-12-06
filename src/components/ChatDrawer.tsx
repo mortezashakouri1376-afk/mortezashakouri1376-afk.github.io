@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import {
   QUICK_CHAT_PHRASES,
+  TEAM_META,
   type ChatMessage,
   type HistoryItem,
   type PlayerState,
@@ -24,6 +25,7 @@ import {
 interface ChatDrawerProps {
   open: boolean;
   initialTab?: 'chat' | 'log' | 'players';
+  onTabChange?: (tab: 'chat' | 'log' | 'players') => void;
   onClose: () => void;
   chatLog: ChatMessage[];
   history: HistoryItem[];
@@ -40,6 +42,7 @@ interface ChatDrawerProps {
 export const ChatDrawer: React.FC<ChatDrawerProps> = ({
   open,
   initialTab = 'chat',
+  onTabChange,
   onClose,
   chatLog,
   history,
@@ -53,6 +56,11 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
   onTypingChange,
 }) => {
   const [tab, setTab] = useState<'chat' | 'log' | 'players'>(initialTab);
+
+  const selectTab = (next: 'chat' | 'log' | 'players') => {
+    setTab(next);
+    onTabChange?.(next);
+  };
   const [text, setText] = useState('');
   const [replyTo, setReplyTo] = useState<ChatMessage | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
@@ -125,7 +133,7 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
         <div className="flex items-center gap-1 rounded-lg bg-[#120E0C] p-1">
           <button
             type="button"
-            onClick={() => setTab('chat')}
+            onClick={() => selectTab('chat')}
             className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
               tab === 'chat' ? 'bg-[#D98A36] text-[#120E0C]' : 'text-[#D6C7B5] hover:text-[#F5EDE3]'
             }`}
@@ -135,7 +143,7 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => setTab('players')}
+            onClick={() => selectTab('players')}
             className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
               tab === 'players' ? 'bg-[#D98A36] text-[#120E0C]' : 'text-[#D6C7B5] hover:text-[#F5EDE3]'
             }`}
@@ -145,7 +153,7 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => setTab('log')}
+            onClick={() => selectTab('log')}
             className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
               tab === 'log' ? 'bg-[#D98A36] text-[#120E0C]' : 'text-[#D6C7B5] hover:text-[#F5EDE3]'
             }`}
@@ -303,8 +311,16 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
                       {isHost && <Crown className="h-3.5 w-3.5 shrink-0 text-[#F0A94F]" />}
                       {p.isBot && <Bot className="h-3.5 w-3.5 shrink-0 text-[#2EA87E]" />}
                     </div>
-                    <div className="flex items-center gap-1.5 text-xs text-[#A3917E] tabular-nums">
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs text-[#A3917E] tabular-nums">
                       <span className="text-[#F0A94F] font-semibold">{p.score} امتیاز</span>
+                      {p.team && (
+                        <span
+                          className="font-semibold"
+                          style={{ color: TEAM_META[p.team].color }}
+                        >
+                          · {TEAM_META[p.team].label}
+                        </span>
+                      )}
                       {p.streak >= 2 && (
                         <span className="inline-flex items-center gap-0.5 text-[#E06D53]">
                           <Flame className="h-3 w-3" />
@@ -376,7 +392,15 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
             [...history].reverse().map((item) => (
               <div
                 key={item.id}
-                className="rounded-xl border border-[#F5EDE3]/8 bg-[#201813] px-3 py-2 text-xs leading-relaxed"
+                className={`rounded-xl border px-3 py-2 text-xs leading-relaxed ${
+                  item.kind === 'powerup'
+                    ? 'border-[#5CC9F5]/35 bg-[#142029]'
+                    : item.kind === 'success'
+                      ? 'border-[#2EA87E]/25 bg-[#15241D]'
+                      : item.kind === 'danger'
+                        ? 'border-[#E06D53]/25 bg-[#281614]'
+                        : 'border-[#F5EDE3]/8 bg-[#201813]'
+                }`}
               >
                 <span className="font-bold text-[#F0A94F]">{item.author}: </span>
                 <span className="text-[#D6C7B5]">{item.text}</span>

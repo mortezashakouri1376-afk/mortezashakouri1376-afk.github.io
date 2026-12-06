@@ -5,18 +5,37 @@ import {
   AVATARS,
   PLAYER_COLORS,
   type ActiveGraphicsTier,
+  type AudioMixerSettings,
+  type CafeThemeId,
   type ChatMessage,
   type ComboEvent,
+  type CustomWordPack,
   type GameMode,
   type GraphicsPreference,
+  type PlayerProgressionState,
+  type PowerUpEvent,
+  type PowerUpType,
   type ReactionBurst,
   type RoundSummary,
+  type TeamId,
   type WordCategoryId,
 } from '../shared/types';
 import {
+  applyRoundToProgression,
+  claimDailyMission,
+  createDefaultProgression,
+  normalizeProgressionForToday,
+} from '../shared/progression';
+import {
   auth,
+  deleteCustomPackFromFirebase,
   ensureUserDocuments,
+  extractProgressionFromAccount,
+  fetchCustomPacks,
   recordCompletedMatch,
+  saveCustomPackToFirebase,
+  saveProgressionToFirebase,
+  saveUserPreferences,
   signInWithGoogle,
   signOutUser,
   updatePlayerAppearance,
@@ -31,8 +50,17 @@ import { LeaderboardView } from './components/LeaderboardView';
 import { RulesView } from './components/RulesView';
 import { GameRoomView } from './components/GameRoomView';
 import { ChatDrawer } from './components/ChatDrawer';
+import { HostControlsModal } from './components/HostControlsModal';
+import { InteractiveTutorialModal } from './components/InteractiveTutorialModal';
+import { ShareResultModal } from './components/ShareResultModal';
+import { InviteQrModal } from './components/InviteQrModal';
+import { AudioMixerPopover } from './components/AudioMixerPopover';
 
 type LobbyNav = 'lobby' | 'leaderboard' | 'history' | 'rules';
+
+const PROGRESSION_STORAGE_KEY = 'contact_progression_v1';
+const CUSTOM_PACKS_STORAGE_KEY = 'contact_custom_packs_v1';
+const THEME_STORAGE_KEY = 'contact_cafe_theme_v1';
 
 function getInitialJoinCode(): string {
   try {
@@ -44,11 +72,68 @@ function getInitialJoinCode(): string {
   }
 }
 
+function shouldAutostartSolo(): boolean {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    return params.get('autostart') === '1';
+  } catch {
+    return false;
+  }
+}
+
 function loadGraphicsPref(): GraphicsPreference {
   try {
     return localStorage.getItem('contact_graphics_pref') === 'turbo' ? 'turbo' : 'auto';
   } catch {
     return 'auto';
+  }
+}
+
+function loadCafeTheme(): CafeThemeId {
+  try {
+    const raw = localStorage.getItem(THEME_STORAGE_KEY);
+    if (raw === 'rainy' || raw === 'neon' || raw === 'sunset') return raw;
+    return 'cozy';
+  } catch {
+    return 'cozy';
+  }
+}
+
+function loadProgression(): PlayerProgressionState {
+  try {
+    const raw = localStorage.getItem(PROGRESSION_STORAGE_KEY);
+    if (!raw) return createDefaultProgression();
+    const parsed = JSON.parse(raw) as PlayerProgressionState;
+    return normalizeProgressionForToday(parsed);
+  } catch {
+    return createDefaultProgression();
+  }
+}
+
+function saveProgressionLocal(prog: PlayerProgressionState): void {
+  try {
+    localStorage.setItem(PROGRESSION_STORAGE_KEY, JSON.stringify(prog));
+  } catch {
+    // ignore
+  }
+}
+
+function loadCustomPacksLocal(): CustomWordPack[] {
+  try {
+    const raw = localStorage.getItem(CUSTOM_PACKS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as CustomWordPack[];
+    return Array.isArray(parsed) ? parsed.slice(0, 20) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveCustomPacksLocal(packs: CustomWordPack[]): void {
+  try {
+    localStorage.setItem(CUSTOM_PACKS_STORAGE_KEY, JSON.stringify(packs.slice(0, 20)));
+  } catch {
+    // ignore
   }
 }
 
@@ -71,11 +156,16 @@ export function App() {
   const [color, setColor] = useState<string>(
     () => PLAYER_COLORS[Math.floor(Math.random() * PLAYER_COLORS.length)]
   );
-  const [soundEnabled, setSoundEnabled] = useState<boolean>(soundEngine.isEnabled);
+
+  // Audio Mixer, Café Theme, Graphics, Progression & Custom Packs
+  const [audioMixer, setAudioMixer] = useState<AudioMixerSettings>(() => soundEngine.getMixer());
+  const [cafeTheme, setCafeTheme] = useState<CafeThemeId>(loadCafeTheme);
   const [graphicsPreference, setGraphicsPreference] = useState<GraphicsPreference>(loadGraphicsPref);
   const [activeGraphicsTier, setActiveGraphicsTier] = useState<ActiveGraphicsTier>(
     graphicsPreference === 'turbo' ? 'turbo' : 'balanced'
   );
+  const [progression, setProgression] = useState<PlayerProgressionState>(loadProgression);
+  const [customPacks, setCustomPacks] = useState<CustomWordPack[]>(loadCustomPacksLocal);
 
   // Room & UI state
   const [toastMsg, setToastMsg] = useState<string | null>(null);
@@ -84,26 +174,44 @@ export function App() {
   const [recentCombo, setRecentCombo] = useState<ComboEvent | null>(null);
   const [activeComboBanner, setActiveComboBanner] = useState<ComboEvent | null>(null);
   const comboTimerRef = useRef<number | null>(null);
-  const [suggestedWord, setSuggestedWord] = useState<string>('');
+  const [recentPowerUp, setRecentPowerUp] = useState<PowerUpEvent | null>(null);
+  const [activePowerUpBanner, setActivePowerUpBanner] = useState<PowerUpEvent | null>(null);
+  const powerUpTimerRef = useRef<number | null>(null);
+  const [hostPrivateHint, setHostPrivateHint] = useState<string | null>(null);
+  const [suggestedWord, setSuggestedWord] = useState<{ word: string; seq: number } | null>(null);
   const [cameraPreset, setCameraPreset] = useState<CameraPreset>('auto');
   const [selectedPlayerId, setSelectedPlayerId] = useState<string | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<'chat' | 'log' | 'players'>('chat');
   const [unreadChatCount, setUnreadChatCount] = useState(0);
 
-  // Integer-only timers (prevents needless React re-renders every frame!)
+  // Modals
+  const [showHostControls, setShowHostControls] = useState(false);
+  const [showTutorial, setShowTutorial] = useState(false);
+  const [showShareResult, setShowShareResult] = useState(false);
+  const [showInviteQr, setShowInviteQr] = useState(false);
+  const [showAudioMixer, setShowAudioMixer] = useState(false);
+
+  // Integer-only timers
   const [countdownSeconds, setCountdownSeconds] = useState(0);
   const [clueRemainingSeconds, setClueRemainingSeconds] = useState<number | null>(null);
   const [submitRemainingSeconds, setSubmitRemainingSeconds] = useState<number | null>(null);
 
   const initialJoinCode = useMemo(() => getInitialJoinCode(), []);
+  const autostartSolo = useMemo(() => shouldAutostartSolo(), []);
+  const autostartTriggeredRef = useRef(false);
+
   const drawerOpenRef = useRef(drawerOpen);
   drawerOpenRef.current = drawerOpen;
+  const drawerTabRef = useRef(drawerTab);
+  drawerTabRef.current = drawerTab;
   const savedRoundsRef = useRef<Set<string>>(new Set());
   const firebaseUserRef = useRef<User | null>(null);
   firebaseUserRef.current = firebaseUser;
   const userProfileRef = useRef<PublicPlayerProfile | null>(null);
   userProfileRef.current = userProfile;
+  const progressionRef = useRef<PlayerProgressionState>(progression);
+  progressionRef.current = progression;
   const appearanceRef = useRef({ playerName, avatar, color });
   appearanceRef.current = { playerName, avatar, color };
 
@@ -117,9 +225,14 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    soundEngine.setAmbienceTheme(cafeTheme);
+  }, [cafeTheme]);
+
+  useEffect(() => {
     return () => {
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
       if (comboTimerRef.current) window.clearTimeout(comboTimerRef.current);
+      if (powerUpTimerRef.current) window.clearTimeout(powerUpTimerRef.current);
     };
   }, []);
 
@@ -148,14 +261,55 @@ export function App() {
         if (publicProfile.displayName) setPlayerName(publicProfile.displayName);
         if (privateAccount.preferredAvatar) setAvatar(privateAccount.preferredAvatar);
         if (privateAccount.preferredColor) setColor(privateAccount.preferredColor);
+        if (privateAccount.cafeTheme) {
+          setCafeTheme(privateAccount.cafeTheme);
+          try {
+            localStorage.setItem(THEME_STORAGE_KEY, privateAccount.cafeTheme);
+          } catch {
+            // ignore
+          }
+        }
+        if (
+          typeof privateAccount.sfxVolume === 'number' ||
+          typeof privateAccount.ambienceVolume === 'number' ||
+          typeof privateAccount.voiceVolume === 'number'
+        ) {
+          const syncedMixer = soundEngine.setMixer({
+            sfx: privateAccount.sfxVolume ?? soundEngine.getMixer().sfx,
+            ambience: privateAccount.ambienceVolume ?? soundEngine.getMixer().ambience,
+            voice: privateAccount.voiceVolume ?? soundEngine.getMixer().voice,
+            muted: !privateAccount.soundEnabled,
+          });
+          setAudioMixer(syncedMixer);
+        }
+
+        const mergedProg = extractProgressionFromAccount(privateAccount, progressionRef.current);
+        setProgression(mergedProg);
+        saveProgressionLocal(mergedProg);
+
+        // Merge cloud custom word packs with local ones
+        const cloudPacks = await fetchCustomPacks(user.uid).catch(() => []);
+        if (cloudPacks.length > 0) {
+          setCustomPacks((local) => {
+            const byId = new Map<string, CustomWordPack>();
+            for (const p of local) byId.set(p.id, p);
+            for (const p of cloudPacks) byId.set(p.id, p);
+            const merged = Array.from(byId.values())
+              .sort((a, b) => b.updatedAt - a.updatedAt)
+              .slice(0, 20);
+            saveCustomPacksLocal(merged);
+            return merged;
+          });
+        }
       } catch {
-        // Handled cleanly; user remains authenticated
+        // User remains signed in cleanly
       }
     });
     return unsub;
   }, []);
 
   const voiceSignalHandlerRef = useRef<(from: string, signal: unknown) => void>(() => {});
+  const leaveVoiceRef = useRef<() => void>(() => {});
   const roomPlayersCountRef = useRef<number>(1);
   const playerIdRef = useRef<string | null>(null);
   const isSpectatorRef = useRef<boolean>(false);
@@ -163,14 +317,31 @@ export function App() {
   const handleRoundSummary = useCallback(
     async (summary: RoundSummary) => {
       soundEngine.victory();
-      const user = firebaseUserRef.current;
-      const profile = userProfileRef.current;
       const myPid = playerIdRef.current;
-
-      if (!user || !profile || !myPid || isSpectatorRef.current || savedRoundsRef.current.has(summary.roundId)) {
+      if (!myPid || isSpectatorRef.current || savedRoundsRef.current.has(summary.roundId)) {
         return;
       }
       savedRoundsRef.current.add(summary.roundId);
+
+      // Update local progression (XP, Level, Badges, Daily Missions) even for guests!
+      const { next: nextProg, xpEarned, newlyUnlockedBadges } = applyRoundToProgression(
+        progressionRef.current,
+        summary,
+        myPid
+      );
+      setProgression(nextProg);
+      saveProgressionLocal(nextProg);
+
+      if (newlyUnlockedBadges.length > 0) {
+        soundEngine.badgeUnlock();
+        showToast(
+          `🏅 مدال جدید باز شد: ${newlyUnlockedBadges.map((b) => `${b.icon} ${b.title}`).join('، ')} (+${xpEarned} XP)`
+        );
+      }
+
+      const user = firebaseUserRef.current;
+      const profile = userProfileRef.current;
+      if (!user || !profile) return;
 
       try {
         const updated = await recordCompletedMatch(
@@ -181,10 +352,14 @@ export function App() {
           roomPlayersCountRef.current,
           appearanceRef.current.playerName || profile.displayName,
           appearanceRef.current.avatar,
-          appearanceRef.current.color
+          appearanceRef.current.color,
+          nextProg,
+          xpEarned
         );
         setUserProfile(updated);
-        showToast('امتیاز و نتیجه راند در پروفایل Firebase شما ذخیره شد.');
+        if (newlyUnlockedBadges.length === 0) {
+          showToast(`نتیجه راند و +${xpEarned} XP در پروفایل Firebase ذخیره شد.`);
+        }
       } catch {
         // Silent fallback without disrupting gameplay
       }
@@ -209,8 +384,56 @@ export function App() {
     }, 3600);
   }, []);
 
+  const handlePowerUpEvent = useCallback((event: PowerUpEvent) => {
+    setRecentPowerUp(event);
+    setActivePowerUpBanner(event);
+    if (event.powerType === 'freeze') {
+      soundEngine.powerupFreeze();
+    } else if (event.powerType === 'shield') {
+      if (event.message.includes('خنثی')) soundEngine.shieldBreak();
+      else soundEngine.powerupShield();
+    } else {
+      soundEngine.powerupHint();
+    }
+    if (powerUpTimerRef.current) window.clearTimeout(powerUpTimerRef.current);
+    powerUpTimerRef.current = window.setTimeout(() => {
+      setActivePowerUpBanner(null);
+      powerUpTimerRef.current = null;
+    }, 3800);
+  }, []);
+
+  const handleHostHintReveal = useCallback(
+    (message: string) => {
+      setHostPrivateHint(message);
+      soundEngine.powerupHint();
+      showToast(`💡 ${message}`);
+    },
+    [showToast]
+  );
+
+  const handleKicked = useCallback(
+    (message: string) => {
+      leaveVoiceRef.current();
+      setDrawerOpen(false);
+      setShowHostControls(false);
+      setShowInviteQr(false);
+      setShowShareResult(false);
+      setSelectedPlayerId(null);
+      setUnreadChatCount(0);
+      setSuggestedWord(null);
+      setHostPrivateHint(null);
+      setActiveComboBanner(null);
+      setActivePowerUpBanner(null);
+      soundEngine.fail();
+      showToast(message || 'توسط میزبان از اتاق خارج شدید.');
+    },
+    [showToast]
+  );
+
+  // Bug #11 fix: Only suppress unread counter when drawer is open AND actively on the chat tab
   const handleIncomingChat = useCallback((msg: ChatMessage) => {
-    if (!drawerOpenRef.current && msg.playerId !== playerIdRef.current) {
+    const viewingChat = drawerOpenRef.current && drawerTabRef.current === 'chat';
+    if (!viewingChat && msg.playerId !== playerIdRef.current) {
       setUnreadChatCount((c) => c + 1);
     }
   }, []);
@@ -225,11 +448,14 @@ export function App() {
       setRecentReaction(burst);
     },
     onComboEvent: handleComboEvent,
+    onPowerUpEvent: handlePowerUpEvent,
+    onHostHintReveal: handleHostHintReveal,
+    onKicked: handleKicked,
     onVoiceSignal: (from, signal) => {
       voiceSignalHandlerRef.current(from, signal);
     },
     onWordSuggestion: (word) => {
-      setSuggestedWord(word);
+      setSuggestedWord((prev) => ({ word, seq: (prev?.seq ?? 0) + 1 }));
       soundEngine.click();
     },
     onRoundSummary: (summary) => {
@@ -246,11 +472,45 @@ export function App() {
     socket.playerId,
     socket.roomState?.players || [],
     socket.send,
-    showToast
+    showToast,
+    audioMixer.muted ? 0 : audioMixer.voice
   );
   voiceSignalHandlerRef.current = voice.handleVoiceSignal;
+  leaveVoiceRef.current = voice.leaveVoice;
 
-  // Phase change audio feedback
+  const inRoom = Boolean(socket.roomState && socket.playerId);
+
+  // Mirror state on body data-state for reliable automated inspection
+  useEffect(() => {
+    if (!inRoom) {
+      document.body.dataset.state = 'title';
+    } else if (socket.roomState?.phase === 'ended') {
+      document.body.dataset.state = 'gameover';
+    } else {
+      document.body.dataset.state = 'playing';
+    }
+  }, [inRoom, socket.roomState?.phase]);
+
+  // Support ?autostart=1 for instant solo practice launch
+  useEffect(() => {
+    if (!autostartSolo || autostartTriggeredRef.current || inRoom || socket.status !== 'connected') {
+      return;
+    }
+    autostartTriggeredRef.current = true;
+    const guestName = playerName.trim() || 'بازیکن';
+    if (!playerName.trim()) setPlayerName(guestName);
+    socket.send({
+      type: 'room:create_solo',
+      name: guestName,
+      avatar,
+      color,
+      category: 'general',
+      uid: firebaseUser?.uid || null,
+      photoURL: firebaseUser?.photoURL || '',
+    });
+  }, [autostartSolo, inRoom, socket.status, playerName, avatar, color, firebaseUser, socket]);
+
+  // Phase change audio feedback & host private hint reset
   const prevPhaseRef = useRef<string | null>(null);
   const prevRevealedRef = useRef<number>(0);
   const prevClueRef = useRef<string | null>(null);
@@ -262,12 +522,19 @@ export function App() {
       prevRevealedRef.current = 0;
       prevClueRef.current = null;
       setSelectedPlayerId(null);
+      setHostPrivateHint(null);
+      setShowHostControls(false);
+      setShowShareResult(false);
+      setShowInviteQr(false);
       return;
     }
 
     if (rs.phase !== prevPhaseRef.current) {
       if (rs.phase === 'countdown') soundEngine.contact();
       else if (rs.phase === 'submit') soundEngine.click();
+      if (rs.phase === 'setup' || rs.phase === 'ended') {
+        setHostPrivateHint(null);
+      }
       prevPhaseRef.current = rs.phase;
     }
 
@@ -277,13 +544,14 @@ export function App() {
     prevRevealedRef.current = rs.revealedPrefix.length;
 
     const clueSig = rs.currentClue ? `${rs.currentClue.playerId}:${rs.currentClue.createdAt}` : null;
-    if (clueSig && clueSig !== prevClueRef.current) {
-      soundEngine.clue();
+    if (clueSig !== prevClueRef.current) {
+      setHostPrivateHint(null);
+      if (clueSig) soundEngine.clue();
+      prevClueRef.current = clueSig;
     }
-    prevClueRef.current = clueSig;
   }, [socket.roomState]);
 
-  // Zero-idle-churn synchronized timers (runs ONLY when an active deadline exists!)
+  // Zero-idle-churn synchronized timers
   const lastTickSecRef = useRef<number>(-1);
   const countdownEndsAt = socket.roomState?.phase === 'countdown' ? socket.roomState.countdownEndsAt : null;
   const clueExpiresAt = socket.roomState?.phase === 'clue' ? socket.roomState.currentClue?.clueExpiresAt || null : null;
@@ -342,6 +610,11 @@ export function App() {
       } catch {
         // ignore
       }
+      if (firebaseUserRef.current) {
+        void saveUserPreferences(firebaseUserRef.current.uid, {
+          graphicsQuality: next === 'turbo' ? 'turbo' : 'high',
+        }).catch(() => {});
+      }
       showToast(
         next === 'turbo'
           ? 'حالت سریع فعال شد (سایه و ذرات سبک برای ۶۰ فریم پایدار).'
@@ -350,6 +623,104 @@ export function App() {
       return next;
     });
   }, [showToast]);
+
+  const handleChangeCafeTheme = useCallback(
+    (nextTheme: CafeThemeId) => {
+      soundEngine.init();
+      soundEngine.click();
+      setCafeTheme(nextTheme);
+      soundEngine.setAmbienceTheme(nextTheme);
+      try {
+        localStorage.setItem(THEME_STORAGE_KEY, nextTheme);
+      } catch {
+        // ignore
+      }
+      if (firebaseUserRef.current) {
+        void saveUserPreferences(firebaseUserRef.current.uid, { cafeTheme: nextTheme }).catch(() => {});
+      }
+    },
+    []
+  );
+
+  const handleAudioMixerChange = useCallback((patch: Partial<AudioMixerSettings>) => {
+    soundEngine.init();
+    const next = soundEngine.setMixer(patch);
+    setAudioMixer(next);
+    if (firebaseUserRef.current) {
+      void saveUserPreferences(firebaseUserRef.current.uid, { mixer: next }).catch(() => {});
+    }
+  }, []);
+
+  const handleToggleSound = useCallback(() => {
+    soundEngine.init();
+    const enabled = soundEngine.toggle();
+    const next = soundEngine.getMixer();
+    setAudioMixer(next);
+    if (firebaseUserRef.current) {
+      void saveUserPreferences(firebaseUserRef.current.uid, { mixer: next }).catch(() => {});
+    }
+    void enabled;
+  }, []);
+
+  const handleClaimMission = useCallback(
+    (missionId: string) => {
+      const { next, xpGranted } = claimDailyMission(progressionRef.current, missionId);
+      if (xpGranted <= 0) return;
+      soundEngine.badgeUnlock();
+      setProgression(next);
+      saveProgressionLocal(next);
+      showToast(`جایزه ماموریت روزانه دریافت شد: +${xpGranted} XP!`);
+      if (firebaseUserRef.current) {
+        void saveProgressionToFirebase(firebaseUserRef.current.uid, next, xpGranted).catch(() => {});
+      }
+    },
+    [showToast]
+  );
+
+  const handleSaveCustomPack = useCallback(
+    (input: { id?: string; title: string; words: string[] }): CustomWordPack | null => {
+      const cleanWords = input.words
+        .map((w) => w.trim().slice(0, 40))
+        .filter((w) => w.length >= 2)
+        .slice(0, 40);
+      if (cleanWords.length < 3) {
+        showToast('بسته کلمات باید حداقل ۳ کلمه معتبر داشته باشد.');
+        return null;
+      }
+      const pack: CustomWordPack = {
+        id: input.id || `pack_${Date.now().toString(36)}`,
+        title: input.title.trim().slice(0, 32) || 'بسته کلمات من',
+        words: cleanWords,
+        updatedAt: Date.now(),
+      };
+      setCustomPacks((prev) => {
+        const next = [pack, ...prev.filter((p) => p.id !== pack.id)].slice(0, 20);
+        saveCustomPacksLocal(next);
+        return next;
+      });
+      if (firebaseUserRef.current) {
+        void saveCustomPackToFirebase(firebaseUserRef.current.uid, pack).catch(() => {});
+      }
+      showToast(`بسته «${pack.title}» با ${pack.words.length} کلمه ذخیره شد.`);
+      return pack;
+    },
+    [showToast]
+  );
+
+  const handleDeleteCustomPack = useCallback(
+    (packId: string) => {
+      setCustomPacks((prev) => {
+        const next = prev.filter((p) => p.id !== packId);
+        saveCustomPacksLocal(next);
+        return next;
+      });
+      if (firebaseUserRef.current) {
+        void deleteCustomPackFromFirebase(firebaseUserRef.current.uid, packId).catch(() => {});
+      }
+      showToast('بسته کلمات سفارشی حذف شد.');
+    },
+    [showToast]
+  );
 
   const handleSignInGoogle = async () => {
     setAuthBusy(true);
@@ -391,6 +762,9 @@ export function App() {
     category: WordCategoryId;
     autoRotateHost: boolean;
     tournamentRounds: 0 | 3 | 5;
+    teamMode: boolean;
+    customWords?: string[];
+    customPackTitle?: string | null;
   }) => {
     soundEngine.init();
     soundEngine.click();
@@ -406,13 +780,15 @@ export function App() {
     });
   };
 
-  const handleStartSoloPractice = (category: WordCategoryId) => {
+  const handleStartSoloPractice = (category: WordCategoryId = 'general') => {
+    const activeName = playerName.trim() || 'بازیکن';
+    if (!playerName.trim()) setPlayerName(activeName);
     soundEngine.init();
     soundEngine.click();
     syncAppearanceIfSignedIn();
     socket.send({
       type: 'room:create_solo',
-      name: playerName.trim(),
+      name: activeName,
       avatar,
       color,
       category,
@@ -461,29 +837,18 @@ export function App() {
     voice.leaveVoice();
     socket.leaveRoom();
     setDrawerOpen(false);
+    setShowHostControls(false);
+    setShowInviteQr(false);
+    setShowShareResult(false);
     setSelectedPlayerId(null);
     setUnreadChatCount(0);
-    setSuggestedWord('');
+    setSuggestedWord(null);
+    setHostPrivateHint(null);
     setActiveComboBanner(null);
-    if (window.location.search.includes('room=')) {
+    setActivePowerUpBanner(null);
+    if (window.location.search.includes('room=') || window.location.search.includes('autostart=')) {
       window.history.replaceState({}, '', window.location.pathname);
     }
-  };
-
-  const handleCopyInviteLink = async () => {
-    if (!socket.roomCode) return;
-    const url = `${window.location.origin}${window.location.pathname}?room=${socket.roomCode}`;
-    try {
-      await navigator.clipboard.writeText(url);
-      showToast(`لینک دعوت اتاق ${socket.roomCode} کپی شد!`);
-    } catch {
-      showToast(`کد اتاق: ${socket.roomCode}`);
-    }
-  };
-
-  const handleToggleSound = () => {
-    const next = soundEngine.toggle();
-    setSoundEnabled(next);
   };
 
   const handleOpenDrawer = (tab: 'chat' | 'players' | 'log') => {
@@ -492,7 +857,14 @@ export function App() {
     if (tab === 'chat') setUnreadChatCount(0);
   };
 
-  const inRoom = Boolean(socket.roomState && socket.playerId);
+  const handleDrawerTabChange = (tab: 'chat' | 'log' | 'players') => {
+    setDrawerTab(tab);
+    if (tab === 'chat') setUnreadChatCount(0);
+  };
+
+  const showTrophy = Boolean(
+    socket.roomState?.phase === 'ended' && socket.roomState?.tournamentFinished
+  );
 
   return (
     <div className="relative min-h-screen w-full text-[#F5EDE3]">
@@ -510,6 +882,11 @@ export function App() {
         speakingLevelsRef={voice.speakingLevelsRef}
         recentReaction={recentReaction}
         recentCombo={recentCombo}
+        recentPowerUp={recentPowerUp}
+        cafeTheme={cafeTheme}
+        clueShielded={Boolean(socket.roomState?.currentClue?.shielded)}
+        teamMode={Boolean(socket.roomState?.settings.teamMode)}
+        showTrophy={showTrophy}
         cameraPreset={cameraPreset}
         selectedPlayerId={selectedPlayerId}
         graphicsPreference={graphicsPreference}
@@ -527,8 +904,8 @@ export function App() {
 
       {/* Lobby Mode */}
       {!inRoom && (
-        <div className="relative z-10 min-h-screen bg-gradient-to-b from-[#120E0C]/80 via-[#120E0C]/55 to-[#120E0C]/88">
-          <header className="mx-auto flex max-w-6xl items-center justify-between gap-8 border-b border-[#D98A36]/15 px-4 py-4">
+        <div className="relative z-10 min-h-screen bg-gradient-to-b from-[#120E0C]/82 via-[#120E0C]/58 to-[#120E0C]/90">
+          <header className="mx-auto flex max-w-6xl items-center justify-between gap-4 sm:gap-8 border-b border-[#D98A36]/15 px-4 py-4">
             <button
               type="button"
               onClick={() => setNav('lobby')}
@@ -537,7 +914,7 @@ export function App() {
               کانتکت
             </button>
 
-            <nav className="flex items-center gap-5 sm:gap-7 text-sm font-semibold">
+            <nav aria-label="ناوبری اصلی" className="flex items-center gap-4 sm:gap-7 text-xs sm:text-sm font-semibold overflow-x-auto">
               {(
                 [
                   { id: 'lobby', label: 'لابی بازی' },
@@ -586,7 +963,7 @@ export function App() {
                   type="button"
                   disabled={authBusy}
                   onClick={() => void handleSignInGoogle()}
-                  className="flex items-center gap-2 rounded-xl bg-[#D98A36] px-4 py-2 text-xs font-bold text-[#120E0C] transition-colors hover:bg-[#F0A94F] disabled:opacity-50 whitespace-nowrap shrink-0"
+                  className="flex items-center gap-2 rounded-xl bg-[#D98A36] px-3.5 sm:px-4 py-2 text-xs font-bold text-[#120E0C] transition-colors hover:bg-[#F0A94F] disabled:opacity-50 whitespace-nowrap shrink-0"
                 >
                   <LogIn className="h-3.5 w-3.5" />
                   <span>{authBusy ? 'در حال ورود...' : 'ورود با گوگل'}</span>
@@ -608,8 +985,17 @@ export function App() {
                 initialJoinCode={initialJoinCode}
                 publicRooms={socket.publicRooms}
                 userProfile={userProfile}
+                progression={progression}
+                onClaimMission={handleClaimMission}
+                cafeTheme={cafeTheme}
+                onChangeCafeTheme={handleChangeCafeTheme}
+                customPacks={customPacks}
+                onSaveCustomPack={handleSaveCustomPack}
+                onDeleteCustomPack={handleDeleteCustomPack}
                 graphicsPreference={graphicsPreference}
                 onToggleGraphics={handleToggleGraphics}
+                onOpenTutorial={() => setShowTutorial(true)}
+                onOpenAudioMixer={() => setShowAudioMixer(true)}
                 onCreateRoom={handleCreateRoom}
                 onStartSoloPractice={handleStartSoloPractice}
                 onJoinRoom={handleJoinRoom}
@@ -627,7 +1013,7 @@ export function App() {
             )}
             {nav === 'rules' && (
               <div className="px-4 pb-16">
-                <RulesView />
+                <RulesView onOpenTutorial={() => setShowTutorial(true)} />
               </div>
             )}
           </main>
@@ -647,8 +1033,10 @@ export function App() {
             countdownSeconds={countdownSeconds}
             clueRemainingSeconds={clueRemainingSeconds}
             submitRemainingSeconds={submitRemainingSeconds}
-            soundEnabled={soundEnabled}
+            soundEnabled={!audioMixer.muted}
             onToggleSound={handleToggleSound}
+            cafeTheme={cafeTheme}
+            onChangeCafeTheme={handleChangeCafeTheme}
             graphicsPreference={graphicsPreference}
             activeGraphicsTier={activeGraphicsTier}
             onToggleGraphics={handleToggleGraphics}
@@ -660,11 +1048,18 @@ export function App() {
             onToggleMute={voice.toggleMute}
             unreadChatCount={unreadChatCount}
             onOpenDrawer={handleOpenDrawer}
+            onOpenHostControls={() => setShowHostControls(true)}
+            onOpenInviteQr={() => setShowInviteQr(true)}
+            onOpenAudioMixer={() => setShowAudioMixer(true)}
+            onOpenTutorial={() => setShowTutorial(true)}
+            onOpenShareResult={() => setShowShareResult(true)}
             cameraPreset={cameraPreset}
             onChangeCameraPreset={setCameraPreset}
             selectedPlayerId={selectedPlayerId}
             onClearSelectedPlayer={() => setSelectedPlayerId(null)}
             activeComboBanner={activeComboBanner}
+            activePowerUpBanner={activePowerUpBanner}
+            hostPrivateHint={hostPrivateHint}
             suggestedWord={suggestedWord}
             onRequestWordSuggestion={() => socket.send({ type: 'room:suggest_word' })}
             onSetSecret={(word) => socket.send({ type: 'room:set_secret', secret: word })}
@@ -672,25 +1067,29 @@ export function App() {
             onAddBot={() => socket.send({ type: 'room:add_bot' })}
             onRemoveBot={() => socket.send({ type: 'room:remove_bot' })}
             onTakeSeat={handleTakeSeat}
+            onSwitchTeam={(team: TeamId) => socket.send({ type: 'room:switch_team', team })}
+            onUsePowerUp={(powerType: PowerUpType) =>
+              socket.send({ type: 'powerup:use', powerType })
+            }
             onPostClue={(clue, word) => socket.send({ type: 'room:post_clue', clue, word })}
             onConnectClue={() => socket.send({ type: 'room:connect' })}
             onDisconnectGuess={(guess) => socket.send({ type: 'room:disconnect_guess', guess })}
             onSubmitWord={(word) => socket.send({ type: 'room:submit_word', word })}
             onNextRound={() => {
-              setSuggestedWord('');
+              setSuggestedWord(null);
               socket.send({ type: 'room:next_round' });
             }}
             onEndGame={() => socket.send({ type: 'room:end_game' })}
             onSendReaction={(emoji, targetPlayerId) =>
               socket.send({ type: 'reaction:send', emoji, targetPlayerId })
             }
-            onCopyInviteLink={() => void handleCopyInviteLink()}
             onLeaveRoom={handleLeaveRoom}
           />
 
           <ChatDrawer
             open={drawerOpen}
             initialTab={drawerTab}
+            onTabChange={handleDrawerTabChange}
             onClose={() => setDrawerOpen(false)}
             chatLog={socket.chatLog}
             history={socket.roomState.history}
@@ -704,6 +1103,66 @@ export function App() {
             onTypingChange={(isTyping) => socket.send({ type: 'chat:typing', isTyping })}
           />
         </>
+      )}
+
+      {/* Host Controls Modal */}
+      {showHostControls && inRoom && socket.roomState && socket.playerId && (
+        <HostControlsModal
+          roomState={socket.roomState}
+          myPlayerId={socket.playerId}
+          customPacks={customPacks}
+          onUpdateSettings={(settings) =>
+            socket.send({ type: 'room:update_settings', ...settings })
+          }
+          onSetCustomPack={(title, words) =>
+            socket.send({ type: 'room:set_custom_pack', title, words })
+          }
+          onTransferHost={(targetPlayerId) =>
+            socket.send({ type: 'room:transfer_host', targetPlayerId })
+          }
+          onKickPlayer={(targetPlayerId) =>
+            socket.send({ type: 'room:kick_player', targetPlayerId })
+          }
+          onClose={() => setShowHostControls(false)}
+        />
+      )}
+
+      {/* Interactive Tutorial Modal */}
+      {showTutorial && (
+        <InteractiveTutorialModal
+          onClose={() => setShowTutorial(false)}
+          onStartSoloPractice={!inRoom ? () => handleStartSoloPractice('general') : undefined}
+        />
+      )}
+
+      {/* Share Match Result Card Modal */}
+      {showShareResult && inRoom && socket.roomState?.lastRoundSummary && (
+        <ShareResultModal
+          summary={socket.roomState.lastRoundSummary}
+          roomTitle={socket.roomState.settings.title}
+          cafeTheme={cafeTheme}
+          onClose={() => setShowShareResult(false)}
+          onToast={showToast}
+        />
+      )}
+
+      {/* Quick Invite QR Modal */}
+      {showInviteQr && inRoom && socket.roomState && (
+        <InviteQrModal
+          roomCode={socket.roomState.code}
+          roomTitle={socket.roomState.settings.title}
+          onClose={() => setShowInviteQr(false)}
+          onToast={showToast}
+        />
+      )}
+
+      {/* 3-Channel Audio Mixer Popover */}
+      {showAudioMixer && (
+        <AudioMixerPopover
+          mixer={audioMixer}
+          onChange={handleAudioMixerChange}
+          onClose={() => setShowAudioMixer(false)}
+        />
       )}
 
       {/* Clean Toast Banner */}

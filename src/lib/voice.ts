@@ -5,18 +5,21 @@ import { soundEngine } from './sound';
 interface VoicePeer {
   pc: RTCPeerConnection;
   audioEl: HTMLAudioElement | null;
+  sourceNode: MediaStreamAudioSourceNode | null;
   analyser: AnalyserNode | null;
   data: Uint8Array<ArrayBuffer> | null;
   polite: boolean;
   makingOffer: boolean;
   ignoreOffer: boolean;
+  iceRestarted: boolean;
 }
 
 export function useVoiceChat(
   playerId: string | null,
   players: PlayerState[],
   send: (payload: Record<string, unknown>) => boolean,
-  onToast: (msg: string) => void
+  onToast: (msg: string) => void,
+  voiceVolume = 0.9
 ) {
   const [inVoice, setInVoice] = useState(false);
   const [muted, setMuted] = useState(false);
@@ -29,40 +32,71 @@ export function useVoiceChat(
 
   const peersRef = useRef<Map<string, VoicePeer>>(new Map());
   const localStreamRef = useRef<MediaStream | null>(null);
+  const localSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const localAnalyserRef = useRef<AnalyserNode | null>(null);
   const localDataRef = useRef<Uint8Array<ArrayBuffer> | null>(null);
   const meterTimerRef = useRef<number | null>(null);
   const inVoiceRef = useRef(false);
   const mutedRef = useRef(false);
   const playerIdRef = useRef(playerId);
+  const voiceVolumeRef = useRef(Math.min(1, Math.max(0, voiceVolume)));
 
   inVoiceRef.current = inVoice;
   mutedRef.current = muted;
   playerIdRef.current = playerId;
+  voiceVolumeRef.current = Math.min(1, Math.max(0, voiceVolume));
 
-  const createAnalyser = useCallback((stream: MediaStream): AnalyserNode | null => {
-    try {
-      const ctx = soundEngine.init();
-      if (!ctx) return null;
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 256;
-      const source = ctx.createMediaStreamSource(stream);
-      source.connect(analyser);
-      return analyser;
-    } catch {
-      return null;
+  // Sync live mixer voice volume to all connected remote audio elements
+  useEffect(() => {
+    const vol = Math.min(1, Math.max(0, voiceVolume));
+    for (const peer of peersRef.current.values()) {
+      if (peer.audioEl) {
+        peer.audioEl.volume = vol;
+        peer.audioEl.muted = vol === 0;
+      }
     }
-  }, []);
+  }, [voiceVolume]);
+
+  const createAnalyser = useCallback(
+    (
+      stream: MediaStream
+    ): { sourceNode: MediaStreamAudioSourceNode; analyser: AnalyserNode } | null => {
+      try {
+        const ctx = soundEngine.init();
+        if (!ctx) return null;
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 256;
+        const sourceNode = ctx.createMediaStreamSource(stream);
+        sourceNode.connect(analyser);
+        return { sourceNode, analyser };
+      } catch {
+        return null;
+      }
+    },
+    []
+  );
 
   const closePeer = useCallback((id: string) => {
     const peer = peersRef.current.get(id);
     if (!peer) return;
+    // Bug #8 fix: Properly disconnect Web Audio source node to prevent audio graph memory leaks
+    try {
+      peer.sourceNode?.disconnect();
+    } catch {
+      // ignore
+    }
+    try {
+      peer.analyser?.disconnect();
+    } catch {
+      // ignore
+    }
     try {
       peer.pc.close();
     } catch {
       // ignore
     }
     if (peer.audioEl) {
+      peer.audioEl.pause();
       peer.audioEl.srcObject = null;
       peer.audioEl.remove();
     }
@@ -83,11 +117,13 @@ export function useVoiceChat(
       const peer: VoicePeer = {
         pc,
         audioEl: null,
+        sourceNode: null,
         analyser: null,
         data: null,
         polite: myId < remoteId,
         makingOffer: false,
         ignoreOffer: false,
+        iceRestarted: false,
       };
       peersRef.current.set(remoteId, peer);
 
@@ -103,6 +139,20 @@ export function useVoiceChat(
         }
       };
 
+      pc.onconnectionstatechange = () => {
+        // Bug #8 fix: Recover failed ICE/DTLS paths once via restartIce
+        if (pc.connectionState === 'failed' && !peer.iceRestarted) {
+          peer.iceRestarted = true;
+          try {
+            pc.restartIce();
+          } catch {
+            // ignore
+          }
+        } else if (pc.connectionState === 'connected') {
+          peer.iceRestarted = false;
+        }
+      };
+
       pc.ontrack = (e) => {
         const stream = e.streams[0] || new MediaStream([e.track]);
         if (!peer.audioEl) {
@@ -110,14 +160,28 @@ export function useVoiceChat(
           audio.autoplay = true;
           audio.setAttribute('playsinline', 'true');
           audio.style.display = 'none';
+          audio.volume = voiceVolumeRef.current;
+          audio.muted = voiceVolumeRef.current === 0;
           document.body.appendChild(audio);
           peer.audioEl = audio;
         }
         peer.audioEl.srcObject = stream;
-        const analyser = createAnalyser(stream);
-        peer.analyser = analyser;
-        if (analyser) {
-          peer.data = new Uint8Array(new ArrayBuffer(analyser.fftSize));
+        peer.audioEl.volume = voiceVolumeRef.current;
+        peer.audioEl.muted = voiceVolumeRef.current === 0;
+        // Bug #8 fix: Explicitly resume playback for mobile autoplay policies
+        void peer.audioEl.play().catch(() => {});
+
+        try {
+          peer.sourceNode?.disconnect();
+          peer.analyser?.disconnect();
+        } catch {
+          // ignore
+        }
+        const nodes = createAnalyser(stream);
+        peer.sourceNode = nodes?.sourceNode || null;
+        peer.analyser = nodes?.analyser || null;
+        if (peer.analyser) {
+          peer.data = new Uint8Array(new ArrayBuffer(peer.analyser.fftSize));
         }
       };
 
@@ -186,12 +250,20 @@ export function useVoiceChat(
     for (const id of Array.from(peersRef.current.keys())) {
       closePeer(id);
     }
+    try {
+      localSourceRef.current?.disconnect();
+      localAnalyserRef.current?.disconnect();
+    } catch {
+      // ignore
+    }
+    localSourceRef.current = null;
+    localAnalyserRef.current = null;
+    localDataRef.current = null;
+
     if (localStreamRef.current) {
       localStreamRef.current.getTracks().forEach((t) => t.stop());
       localStreamRef.current = null;
     }
-    localAnalyserRef.current = null;
-    localDataRef.current = null;
     speakingLevelsRef.current = {};
     lastUiSigRef.current = '';
     setInVoice(false);
@@ -216,10 +288,11 @@ export function useVoiceChat(
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
       });
       localStreamRef.current = stream;
-      const analyser = createAnalyser(stream);
-      localAnalyserRef.current = analyser;
-      if (analyser) {
-        localDataRef.current = new Uint8Array(new ArrayBuffer(analyser.fftSize));
+      const nodes = createAnalyser(stream);
+      localSourceRef.current = nodes?.sourceNode || null;
+      localAnalyserRef.current = nodes?.analyser || null;
+      if (localAnalyserRef.current) {
+        localDataRef.current = new Uint8Array(new ArrayBuffer(localAnalyserRef.current.fftSize));
       }
 
       setInVoice(true);
@@ -309,13 +382,25 @@ export function useVoiceChat(
       if (meterTimerRef.current) window.clearInterval(meterTimerRef.current);
       for (const peer of peersRef.current.values()) {
         try {
+          peer.sourceNode?.disconnect();
+          peer.analyser?.disconnect();
           peer.pc.close();
         } catch {
           // ignore
         }
-        peer.audioEl?.remove();
+        if (peer.audioEl) {
+          peer.audioEl.pause();
+          peer.audioEl.srcObject = null;
+          peer.audioEl.remove();
+        }
       }
       peersRef.current.clear();
+      try {
+        localSourceRef.current?.disconnect();
+        localAnalyserRef.current?.disconnect();
+      } catch {
+        // ignore
+      }
       localStreamRef.current?.getTracks().forEach((t) => t.stop());
     };
   }, []);

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   ChatMessage,
   ComboEvent,
+  PowerUpEvent,
   PublicRoomSummary,
   ReactionBurst,
   RoomState,
@@ -18,6 +19,14 @@ interface SavedRoomSession {
 }
 
 const SESSION_KEY = 'contact_cafe_session_v2';
+
+const SAFE_QUEUABLE_TYPES = new Set([
+  'room:create',
+  'room:create_solo',
+  'room:join',
+  'room:spectate',
+  'lobby:subscribe',
+]);
 
 function loadSavedSession(): SavedRoomSession | null {
   try {
@@ -41,6 +50,9 @@ export interface UseGameSocketCallbacks {
   onError: (message: string) => void;
   onReaction: (burst: ReactionBurst) => void;
   onComboEvent: (event: ComboEvent) => void;
+  onPowerUpEvent?: (event: PowerUpEvent) => void;
+  onHostHintReveal?: (message: string) => void;
+  onKicked?: (message: string) => void;
   onVoiceSignal: (from: string, signal: unknown) => void;
   onWordSuggestion: (word: string) => void;
   onRoundSummary: (summary: RoundSummary) => void;
@@ -64,6 +76,8 @@ export function useGameSocket(callbacks: UseGameSocketCallbacks) {
   const pingIntervalRef = useRef<number | null>(null);
   const reconnectAttemptRef = useRef(0);
   const pendingQueueRef = useRef<Record<string, unknown>[]>([]);
+  const awaitingRejoinRef = useRef(false);
+  const unmountedRef = useRef(false);
   const callbacksRef = useRef(callbacks);
   const typingTimersRef = useRef<Map<string, number>>(new Map());
   const sessionRef = useRef<SavedRoomSession | null>(loadSavedSession());
@@ -71,22 +85,38 @@ export function useGameSocket(callbacks: UseGameSocketCallbacks) {
 
   callbacksRef.current = callbacks;
 
+  const flushSafeQueue = useCallback((ws: WebSocket) => {
+    if (ws.readyState !== WebSocket.OPEN) return;
+    while (pendingQueueRef.current.length > 0) {
+      const queued = pendingQueueRef.current.shift();
+      if (queued) ws.send(JSON.stringify(queued));
+    }
+  }, []);
+
   const send = useCallback((payload: Record<string, unknown>) => {
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(payload));
       return true;
     }
-    if (payload.type !== 'ping' && payload.type !== 'chat:typing') {
-      if (pendingQueueRef.current.length < 20) {
-        pendingQueueRef.current.push(payload);
-      }
+    // Bug #7 fix: Only queue safe session-entry actions while connecting; never replay stale gameplay moves after disconnect
+    const type = String(payload.type || '');
+    if (SAFE_QUEUABLE_TYPES.has(type) && pendingQueueRef.current.length < 10) {
+      pendingQueueRef.current.push(payload);
     }
     return false;
   }, []);
 
   const connect = useCallback(() => {
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) return;
+    if (unmountedRef.current) return;
+    // Bug #7 fix: Guard both OPEN and CONNECTING states so duplicate sockets are never opened
+    if (
+      wsRef.current &&
+      (wsRef.current.readyState === WebSocket.OPEN ||
+        wsRef.current.readyState === WebSocket.CONNECTING)
+    ) {
+      return;
+    }
 
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = `${proto}//${window.location.host}/ws`;
@@ -96,6 +126,10 @@ export function useGameSocket(callbacks: UseGameSocketCallbacks) {
     wsRef.current = ws;
 
     ws.onopen = () => {
+      if (unmountedRef.current || wsRef.current !== ws) {
+        ws.close();
+        return;
+      }
       reconnectAttemptRef.current = 0;
       setStatus('connected');
 
@@ -104,6 +138,7 @@ export function useGameSocket(callbacks: UseGameSocketCallbacks) {
 
       const saved = sessionRef.current;
       if (saved?.roomCode && saved?.reconnectToken) {
+        awaitingRejoinRef.current = true;
         ws.send(
           JSON.stringify({
             type: 'room:rejoin',
@@ -111,11 +146,9 @@ export function useGameSocket(callbacks: UseGameSocketCallbacks) {
             reconnectToken: saved.reconnectToken,
           })
         );
-      }
-
-      while (pendingQueueRef.current.length > 0) {
-        const queued = pendingQueueRef.current.shift();
-        if (queued) ws.send(JSON.stringify(queued));
+      } else {
+        awaitingRejoinRef.current = false;
+        flushSafeQueue(ws);
       }
 
       if (pingIntervalRef.current) window.clearInterval(pingIntervalRef.current);
@@ -127,6 +160,7 @@ export function useGameSocket(callbacks: UseGameSocketCallbacks) {
     };
 
     ws.onmessage = (event) => {
+      if (unmountedRef.current || wsRef.current !== ws) return;
       let msg: Record<string, unknown>;
       try {
         msg = JSON.parse(String(event.data));
@@ -170,18 +204,38 @@ export function useGameSocket(callbacks: UseGameSocketCallbacks) {
           if (Array.isArray(msg.chatLog)) {
             setChatLog(msg.chatLog as ChatMessage[]);
           }
+          if (awaitingRejoinRef.current) {
+            awaitingRejoinRef.current = false;
+            pendingQueueRef.current = [];
+          }
           break;
         }
         case 'room:rejoin_failed': {
+          awaitingRejoinRef.current = false;
           sessionRef.current = null;
           saveRoomSession(null);
           setRoomCode(null);
           setRoomState(null);
           setIsSpectator(false);
           setChatLog([]);
+          flushSafeQueue(ws);
+          break;
+        }
+        case 'room:kicked': {
+          awaitingRejoinRef.current = false;
+          sessionRef.current = null;
+          saveRoomSession(null);
+          setRoomCode(null);
+          setRoomState(null);
+          setIsSpectator(false);
+          setChatLog([]);
+          setTypingUsers({});
+          ws.send(JSON.stringify({ type: 'lobby:subscribe' }));
+          callbacksRef.current.onKicked?.(String(msg.message || 'توسط میزبان از اتاق خارج شدید.'));
           break;
         }
         case 'room:left': {
+          awaitingRejoinRef.current = false;
           sessionRef.current = null;
           saveRoomSession(null);
           setRoomCode(null);
@@ -194,7 +248,6 @@ export function useGameSocket(callbacks: UseGameSocketCallbacks) {
         }
         case 'room:state': {
           const nextState = msg.state as RoomState;
-          // Only seed clock offset from room:state if RTT-compensated pong hasn't arrived yet
           if (!hasRttClockRef.current && typeof nextState.serverNow === 'number') {
             setClockOffsetMs(nextState.serverNow - Date.now());
           }
@@ -248,6 +301,14 @@ export function useGameSocket(callbacks: UseGameSocketCallbacks) {
           callbacksRef.current.onComboEvent(msg.event as ComboEvent);
           break;
         }
+        case 'powerup:event': {
+          callbacksRef.current.onPowerUpEvent?.(msg.event as PowerUpEvent);
+          break;
+        }
+        case 'host:hint_reveal': {
+          callbacksRef.current.onHostHintReveal?.(String(msg.message || ''));
+          break;
+        }
         case 'voice:signal': {
           callbacksRef.current.onVoiceSignal(String(msg.from), msg.signal);
           break;
@@ -274,10 +335,18 @@ export function useGameSocket(callbacks: UseGameSocketCallbacks) {
         window.clearInterval(pingIntervalRef.current);
         pingIntervalRef.current = null;
       }
+      if (wsRef.current === ws) {
+        wsRef.current = null;
+      }
+      // Bug #7 fix: Never schedule reconnect or mutate React state after unmount
+      if (unmountedRef.current) return;
+
+      awaitingRejoinRef.current = false;
       setStatus('reconnecting');
       setPingMs(null);
       reconnectAttemptRef.current += 1;
       const delay = Math.min(4500, 300 * Math.pow(1.6, reconnectAttemptRef.current - 1));
+      if (reconnectTimerRef.current) window.clearTimeout(reconnectTimerRef.current);
       reconnectTimerRef.current = window.setTimeout(() => {
         connect();
       }, delay);
@@ -286,15 +355,32 @@ export function useGameSocket(callbacks: UseGameSocketCallbacks) {
     ws.onerror = () => {
       // Handled gracefully by onclose
     };
-  }, []);
+  }, [flushSafeQueue]);
 
   useEffect(() => {
+    unmountedRef.current = false;
     connect();
     return () => {
-      if (reconnectTimerRef.current) window.clearTimeout(reconnectTimerRef.current);
-      if (pingIntervalRef.current) window.clearInterval(pingIntervalRef.current);
+      unmountedRef.current = true;
+      if (reconnectTimerRef.current) {
+        window.clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
+      if (pingIntervalRef.current) {
+        window.clearInterval(pingIntervalRef.current);
+        pingIntervalRef.current = null;
+      }
       for (const t of typingTimersRef.current.values()) window.clearTimeout(t);
-      wsRef.current?.close();
+      typingTimersRef.current.clear();
+      const ws = wsRef.current;
+      wsRef.current = null;
+      if (ws) {
+        ws.onclose = null;
+        ws.onmessage = null;
+        ws.onopen = null;
+        ws.onerror = null;
+        ws.close();
+      }
     };
   }, [connect]);
 

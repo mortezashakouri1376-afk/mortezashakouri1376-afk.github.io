@@ -1,29 +1,49 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   ArrowLeft,
+  Award,
+  BookOpen,
   Bot,
+  Check,
   Coffee,
   DoorOpen,
   Eye,
+  FolderPlus,
   Globe,
   Lock,
+  Palette,
   Plus,
   RotateCw,
+  Sliders,
+  Sparkles,
+  Swords,
   Timer,
+  Trash2,
   Trophy,
   Users,
   Zap,
 } from 'lucide-react';
 import {
   AVATARS,
+  CAFE_THEMES,
   PLAYER_COLORS,
   WORD_CATEGORIES,
+  type CafeThemeId,
+  type CustomWordPack,
   type GameMode,
   type GraphicsPreference,
+  type PlayerProgressionState,
   type PublicRoomSummary,
   type WordCategoryId,
 } from '../../shared/types';
+import {
+  BADGE_DEFINITIONS,
+  calculateLevelFromXp,
+  getDailyMissions,
+} from '../../shared/progression';
 import type { PublicPlayerProfile } from '../lib/firebase';
+
+const RANDOM_GUEST_NAMES = ['آرش کافه', 'باران شب', 'کیان', 'مهسا', 'سپهر', 'نگار', 'پارسا', 'تارا'];
 
 interface LobbyViewProps {
   connected: boolean;
@@ -36,8 +56,17 @@ interface LobbyViewProps {
   initialJoinCode: string;
   publicRooms: PublicRoomSummary[];
   userProfile: PublicPlayerProfile | null;
+  progression: PlayerProgressionState;
+  onClaimMission: (missionId: string) => void;
+  cafeTheme: CafeThemeId;
+  onChangeCafeTheme: (theme: CafeThemeId) => void;
+  customPacks: CustomWordPack[];
+  onSaveCustomPack: (pack: { id?: string; title: string; words: string[] }) => CustomWordPack | null;
+  onDeleteCustomPack: (packId: string) => void;
   graphicsPreference: GraphicsPreference;
   onToggleGraphics: () => void;
+  onOpenTutorial: () => void;
+  onOpenAudioMixer: () => void;
   onCreateRoom: (opts: {
     title: string;
     isPublic: boolean;
@@ -45,6 +74,9 @@ interface LobbyViewProps {
     category: WordCategoryId;
     autoRotateHost: boolean;
     tournamentRounds: 0 | 3 | 5;
+    teamMode: boolean;
+    customWords?: string[];
+    customPackTitle?: string | null;
   }) => void;
   onStartSoloPractice: (category: WordCategoryId) => void;
   onJoinRoom: (code: string) => void;
@@ -74,8 +106,17 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
   initialJoinCode,
   publicRooms,
   userProfile,
+  progression,
+  onClaimMission,
+  cafeTheme,
+  onChangeCafeTheme,
+  customPacks,
+  onSaveCustomPack,
+  onDeleteCustomPack,
   graphicsPreference,
   onToggleGraphics,
+  onOpenTutorial,
+  onOpenAudioMixer,
   onCreateRoom,
   onStartSoloPractice,
   onJoinRoom,
@@ -87,7 +128,50 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
   const [category, setCategory] = useState<WordCategoryId>('general');
   const [autoRotateHost, setAutoRotateHost] = useState(true);
   const [tournamentRounds, setTournamentRounds] = useState<0 | 3 | 5>(0);
+  const [teamMode, setTeamMode] = useState(false);
+  const [selectedPackId, setSelectedPackId] = useState<string>('');
+  const [showPackBuilder, setShowPackBuilder] = useState(false);
+  const [newPackTitle, setNewPackTitle] = useState('');
+  const [newPackWordsText, setNewPackWordsText] = useState('');
   const [joinCode, setJoinCode] = useState(initialJoinCode);
+
+  const levelInfo = useMemo(() => calculateLevelFromXp(progression.xp), [progression.xp]);
+  const dailyMissions = useMemo(() => getDailyMissions(progression), [progression]);
+  const unlockedBadgesSet = useMemo(() => new Set(progression.badges), [progression.badges]);
+
+  const parsedNewWords = useMemo(
+    () =>
+      newPackWordsText
+        .split(/[\n,،؛]+/)
+        .map((w) => w.trim())
+        .filter((w) => w.length >= 2)
+        .slice(0, 40),
+    [newPackWordsText]
+  );
+
+  const selectedPack = useMemo(
+    () => customPacks.find((p) => p.id === selectedPackId) || null,
+    [customPacks, selectedPackId]
+  );
+
+  const pickRandomGuestName = () => {
+    const candidate = RANDOM_GUEST_NAMES[Math.floor(Math.random() * RANDOM_GUEST_NAMES.length)];
+    setPlayerName(candidate);
+  };
+
+  const handleSaveNewPack = () => {
+    if (parsedNewWords.length < 3) return;
+    const saved = onSaveCustomPack({
+      title: newPackTitle.trim() || 'بسته کلمات من',
+      words: parsedNewWords,
+    });
+    if (saved) {
+      setSelectedPackId(saved.id);
+      setNewPackTitle('');
+      setNewPackWordsText('');
+      setShowPackBuilder(false);
+    }
+  };
 
   const handleCreate = (e: React.FormEvent) => {
     e.preventDefault();
@@ -99,6 +183,9 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
       category,
       autoRotateHost,
       tournamentRounds,
+      teamMode,
+      customWords: selectedPack ? selectedPack.words : undefined,
+      customPackTitle: selectedPack ? selectedPack.title : null,
     });
   };
 
@@ -117,17 +204,19 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
 
   return (
     <div className="mx-auto max-w-6xl px-4 pb-16 pt-6">
-      {/* Hero Headline + Quick Turbo & Solo Practice Triggers */}
-      <div className="mx-auto max-w-3xl text-center">
+      {/* Hero Headline + Quick Action Bar */}
+      <div className="mx-auto max-w-4xl text-center">
         <h1 className="font-display text-4xl tracking-tight text-[#F5EDE3] sm:text-5xl text-balance">
           دورهمی کافه شبانه کانتکت
         </h1>
         <p className="mt-2.5 text-sm leading-relaxed text-[#D6C7B5] sm:text-base">
-          پشت میز چوبی سه‌بعدی بنشینید، با ربات‌های هوشمند تمرین کنید یا با دوستانتان در کاپ سرعتی تله‌پاتی بسازید.
+          پشت میز چوبی سه‌بعدی بنشینید، با کارت‌های قدرت کافه و حالت تیمی رقابت کنید یا با ربات‌های هوشمند تمرین نمایید.
         </p>
-        <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
+
+        <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
           <button
             type="button"
+            data-start="true"
             disabled={!connected || !playerName.trim()}
             onClick={() => onStartSoloPractice(category)}
             className="flex items-center gap-2 rounded-xl bg-[#2EA87E] px-5 py-2.5 text-xs font-bold text-[#120E0C] transition-colors hover:bg-[#38C091] disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap"
@@ -135,32 +224,107 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
             <Bot className="h-4 w-4" />
             <span>تمرین فوری تک‌نفره با ربات‌های کافه</span>
           </button>
+
+          <button
+            type="button"
+            onClick={onOpenTutorial}
+            className="flex items-center gap-1.5 rounded-xl border border-[#D98A36]/35 bg-[#231914] px-4 py-2.5 text-xs font-bold text-[#F0A94F] transition-colors hover:bg-[#2F2119] whitespace-nowrap"
+          >
+            <BookOpen className="h-3.5 w-3.5" />
+            <span>راهنمای تعاملی (۴۰ ثانیه)</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenAudioMixer}
+            className="flex items-center gap-1.5 rounded-xl border border-[#D98A36]/25 bg-[#1B1410] px-3.5 py-2.5 text-xs font-semibold text-[#D6C7B5] transition-colors hover:text-[#F5EDE3] whitespace-nowrap"
+          >
+            <Sliders className="h-3.5 w-3.5 text-[#D98A36]" />
+            <span>میکسر صدا</span>
+          </button>
+
           <button
             type="button"
             onClick={onToggleGraphics}
-            className={`flex items-center gap-1.5 rounded-xl border px-4 py-2.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+            className={`flex items-center gap-1.5 rounded-xl border px-3.5 py-2.5 text-xs font-semibold transition-colors whitespace-nowrap ${
               graphicsPreference === 'turbo'
                 ? 'border-[#F0A94F] bg-[#332419] text-[#F0A94F]'
-                : 'border-[#D98A36]/25 bg-[#1B1410]/90 text-[#D6C7B5] hover:text-[#F5EDE3]'
+                : 'border-[#D98A36]/25 bg-[#1B1410] text-[#D6C7B5] hover:text-[#F5EDE3]'
             }`}
           >
             <Zap className="h-3.5 w-3.5" />
             <span>
-              {graphicsPreference === 'turbo'
-                ? 'گرافیک: حالت سریع فعال'
-                : 'گرافیک: هوشمند خودکار'}
+              {graphicsPreference === 'turbo' ? 'گرافیک: حالت سریع' : 'گرافیک: هوشمند'}
             </span>
           </button>
         </div>
+
+        {/* 4 Café Lighting Theme Selector */}
+        <div className="mt-4 inline-flex flex-wrap items-center justify-center gap-1.5 rounded-xl border border-[#D98A36]/20 bg-[#18120E]/92 p-1.5">
+          <span className="flex items-center gap-1 px-2 text-[11px] font-semibold text-[#A3917E]">
+            <Palette className="h-3.5 w-3.5 text-[#D98A36]" />
+            فضای سه‌بعدی کافه:
+          </span>
+          {CAFE_THEMES.map((theme) => (
+            <button
+              key={theme.id}
+              type="button"
+              onClick={() => onChangeCafeTheme(theme.id)}
+              title={theme.description}
+              className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                cafeTheme === theme.id
+                  ? 'bg-[#D98A36] text-[#120E0C]'
+                  : 'text-[#D6C7B5] hover:bg-[#261C16] hover:text-[#F5EDE3]'
+              }`}
+            >
+              <span
+                className="h-2.5 w-2.5 rounded-full border border-black/30"
+                style={{ backgroundColor: theme.accent }}
+              />
+              <span>{theme.label}</span>
+            </button>
+          ))}
+        </div>
       </div>
 
+      {/* Bug #13 fix: Clear invite prompt when arriving via ?room=XXXX without a player name */}
+      {initialJoinCode && !playerName.trim() && (
+        <div
+          role="status"
+          className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#F0A94F]/45 bg-[#2A1E13] px-5 py-3.5 text-sm"
+        >
+          <div className="text-[#F5EDE3]">
+            برای ورود به اتاق <strong className="font-mono text-[#F0A94F]" dir="ltr">{initialJoinCode}</strong> ابتدا نام نمایشی خود را وارد کنید یا یک نام مهمان بسازید.
+          </div>
+          <button
+            type="button"
+            onClick={pickRandomGuestName}
+            className="flex items-center gap-1.5 rounded-xl bg-[#D98A36] px-4 py-2 text-xs font-bold text-[#120E0C] hover:bg-[#F0A94F] whitespace-nowrap"
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            <span>انتخاب نام مهمان تصادفی</span>
+          </button>
+        </div>
+      )}
+
       {/* Identity Strip */}
-      <section className="mt-6 rounded-2xl border border-[#D98A36]/20 bg-[#1B1410]/92 p-5">
+      <section className="mt-5 rounded-2xl border border-[#D98A36]/20 bg-[#1B1410]/94 p-5">
         <div className="grid grid-cols-1 gap-5 lg:grid-cols-12 lg:items-center">
           <div className="lg:col-span-4">
-            <label htmlFor="playerNameInput" className="block text-xs font-semibold text-[#D6C7B5]">
-              نام نمایشی شما پشت میز
-            </label>
+            <div className="flex items-center justify-between gap-2">
+              <label htmlFor="playerNameInput" className="block text-xs font-semibold text-[#D6C7B5]">
+                نام نمایشی شما پشت میز
+              </label>
+              {!playerName.trim() && (
+                <button
+                  type="button"
+                  onClick={pickRandomGuestName}
+                  className="text-[11px] font-semibold text-[#F0A94F] hover:underline"
+                >
+                  نام تصادفی
+                </button>
+              )}
+            </div>
             <input
               id="playerNameInput"
               type="text"
@@ -187,6 +351,7 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                   key={item}
                   type="button"
                   onClick={() => setAvatar(item)}
+                  aria-label={`انتخاب آواتار ${item}`}
                   className={`flex h-9 w-9 items-center justify-center rounded-lg border text-lg transition-transform ${
                     avatar === item
                       ? 'scale-105 border-[#F0A94F] bg-[#332419]'
@@ -214,6 +379,130 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                   style={{ backgroundColor: swatch }}
                 />
               ))}
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Player Progression, Badges & Daily Missions */}
+      <section className="mt-5 rounded-2xl border border-[#D98A36]/20 bg-[#1B1410]/94 p-5">
+        <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+          {/* Level + XP Bar + Badges */}
+          <div className="flex flex-col justify-between gap-4 lg:col-span-5">
+            <div>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-[#F0A94F]/40 bg-[#2C1F15] font-display text-lg font-bold text-[#F0A94F] tabular-nums">
+                    {levelInfo.level}
+                  </div>
+                  <div>
+                    <div className="text-sm font-bold text-[#F5EDE3]">{levelInfo.rankTitle}</div>
+                    <div className="text-xs text-[#A3917E] tabular-nums">
+                      سطح {levelInfo.level} · مجموع {progression.xp} XP
+                      {progression.currentWinStreak >= 2 && (
+                        <span className="text-[#F0A94F]"> · استریک برد {progression.currentWinStreak}</span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+                <span className="text-xs font-bold text-[#F0A94F] tabular-nums">
+                  {levelInfo.currentLevelXp} / {levelInfo.nextLevelXp} XP
+                </span>
+              </div>
+
+              <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-[#120E0C]">
+                <div
+                  className="h-full rounded-full bg-[#D98A36] transition-all duration-300"
+                  style={{ width: `${Math.max(4, levelInfo.progressPct)}%` }}
+                />
+              </div>
+            </div>
+
+            <div>
+              <div className="mb-2 flex items-center justify-between text-xs">
+                <span className="flex items-center gap-1.5 font-semibold text-[#D6C7B5]">
+                  <Award className="h-3.5 w-3.5 text-[#F0A94F]" />
+                  <span>مدال‌های کافه</span>
+                </span>
+                <span className="text-[#A3917E] tabular-nums">
+                  {progression.badges.length} از {BADGE_DEFINITIONS.length}
+                </span>
+              </div>
+              <div className="grid grid-cols-4 gap-1.5">
+                {BADGE_DEFINITIONS.map((b) => {
+                  const unlocked = unlockedBadgesSet.has(b.id);
+                  return (
+                    <div
+                      key={b.id}
+                      title={`${b.title} — ${b.description}`}
+                      className={`flex items-center gap-1.5 rounded-lg border px-2 py-1.5 text-[11px] ${
+                        unlocked
+                          ? 'border-[#D98A36]/45 bg-[#2A1E15] text-[#F5EDE3]'
+                          : 'border-[#F5EDE3]/8 bg-[#130E0C] text-[#8E7D6C] opacity-65'
+                      }`}
+                    >
+                      <span className="text-sm leading-none">{b.icon}</span>
+                      <span className="truncate font-semibold">{b.title}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+
+          {/* 3 Daily Missions */}
+          <div className="border-t border-[#D98A36]/12 pt-4 lg:col-span-7 lg:border-r lg:border-t-0 lg:pr-5 lg:pt-0">
+            <div className="mb-2.5 flex items-center justify-between">
+              <h2 className="text-xs font-bold text-[#F0A94F]">ماموریت‌های روزانه کافه</h2>
+              <span className="text-[11px] text-[#A3917E]">تمدید خودکار روزانه</span>
+            </div>
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+              {dailyMissions.map((m) => {
+                const isDone = m.progress >= m.target;
+                return (
+                  <div
+                    key={m.id}
+                    className={`flex flex-col justify-between rounded-xl border p-3 ${
+                      m.claimed
+                        ? 'border-[#2EA87E]/30 bg-[#14221C]'
+                        : isDone
+                          ? 'border-[#F0A94F]/55 bg-[#2B1F15]'
+                          : 'border-[#F5EDE3]/8 bg-[#140F0D]'
+                    }`}
+                  >
+                    <div>
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="text-xs font-bold text-[#F5EDE3]">{m.title}</span>
+                        <span className="text-[11px] font-bold text-[#F0A94F] tabular-nums">
+                          +{m.xpReward} XP
+                        </span>
+                      </div>
+                      <p className="mt-1 text-[11px] leading-relaxed text-[#A3917E]">{m.description}</p>
+                    </div>
+                    <div className="mt-3 flex items-center justify-between gap-2">
+                      <span className="text-xs font-bold text-[#D6C7B5] tabular-nums">
+                        {m.progress} / {m.target}
+                      </span>
+                      {m.claimed ? (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-bold text-[#56DFAD]">
+                          <Check className="h-3.5 w-3.5" />
+                          دریافت شد
+                        </span>
+                      ) : isDone ? (
+                        <button
+                          type="button"
+                          onClick={() => onClaimMission(m.id)}
+                          className="rounded-lg bg-[#D98A36] px-2.5 py-1 text-[11px] font-bold text-[#120E0C] hover:bg-[#F0A94F]"
+                        >
+                          دریافت جایزه
+                        </button>
+                      ) : (
+                        <span className="text-[11px] text-[#8E7D6C]">در جریان</span>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           </div>
         </div>
@@ -253,7 +542,7 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
               </div>
             </div>
 
-            <div className="mt-5">
+            <div className="mt-4">
               <label htmlFor="roomTitleInput" className="block text-xs font-semibold text-[#D6C7B5]">
                 نام میز (اختیاری)
               </label>
@@ -317,43 +606,138 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
               </div>
             </div>
 
-            {/* Category Selector */}
-            <div className="mt-4">
-              <label htmlFor="categorySelect" className="block text-xs font-semibold text-[#D6C7B5]">
-                دسته‌بندی کلمات
-              </label>
-              <select
-                id="categorySelect"
-                value={category}
-                onChange={(e) => setCategory(e.target.value as WordCategoryId)}
-                className="mt-1.5 w-full rounded-xl border border-[#D98A36]/20 bg-[#120E0C] px-4 py-2.5 text-sm text-[#F5EDE3] outline-none focus:border-[#D98A36]"
-              >
-                {WORD_CATEGORIES.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.label} — {c.description}
-                  </option>
-                ))}
-              </select>
-            </div>
+            {/* Category + Custom Word Pack Selector */}
+            <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label htmlFor="categorySelect" className="block text-xs font-semibold text-[#D6C7B5]">
+                  دسته‌بندی کلمات
+                </label>
+                <select
+                  id="categorySelect"
+                  value={category}
+                  onChange={(e) => setCategory(e.target.value as WordCategoryId)}
+                  className="mt-1.5 w-full rounded-xl border border-[#D98A36]/20 bg-[#120E0C] px-3 py-2.5 text-xs text-[#F5EDE3] outline-none focus:border-[#D98A36]"
+                >
+                  {WORD_CATEGORIES.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.label} — {c.description}
+                    </option>
+                  ))}
+                </select>
+              </div>
 
-            {/* Auto Rotate Host toggle */}
-            <label className="mt-4 flex cursor-pointer items-center justify-between rounded-xl border border-[#F5EDE3]/8 bg-[#140F0D] px-4 py-2.5">
-              <div className="flex items-center gap-2.5">
-                <RotateCw className="h-4 w-4 text-[#D98A36]" />
-                <div>
-                  <div className="text-xs font-bold text-[#F5EDE3]">چرخش خودکار میزبان</div>
-                  <div className="text-[11px] text-[#A3917E]">
-                    در پایان هر راند نوبت میزبانی به بازیکن بعدی می‌رسد
-                  </div>
+              <div>
+                <div className="flex items-center justify-between">
+                  <label htmlFor="customPackSelect" className="block text-xs font-semibold text-[#D6C7B5]">
+                    بسته کلمات سفارشی
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setShowPackBuilder((v) => !v)}
+                    className="inline-flex items-center gap-1 text-[11px] font-bold text-[#F0A94F] hover:underline"
+                  >
+                    <FolderPlus className="h-3 w-3" />
+                    <span>{showPackBuilder ? 'بستن سازنده' : 'ساخت بسته جدید'}</span>
+                  </button>
+                </div>
+                <div className="mt-1.5 flex items-center gap-1.5">
+                  <select
+                    id="customPackSelect"
+                    value={selectedPackId}
+                    onChange={(e) => setSelectedPackId(e.target.value)}
+                    className="min-w-0 flex-1 rounded-xl border border-[#D98A36]/20 bg-[#120E0C] px-3 py-2.5 text-xs text-[#F5EDE3] outline-none focus:border-[#D98A36]"
+                  >
+                    <option value="">بدون بسته سفارشی</option>
+                    {customPacks.map((pack) => (
+                      <option key={pack.id} value={pack.id}>
+                        {pack.title} ({pack.words.length} کلمه)
+                      </option>
+                    ))}
+                  </select>
+                  {selectedPack && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onDeleteCustomPack(selectedPack.id);
+                        setSelectedPackId('');
+                      }}
+                      aria-label={`حذف بسته ${selectedPack.title}`}
+                      className="flex h-10 w-9 shrink-0 items-center justify-center rounded-xl border border-[#E06D53]/35 bg-[#2A1715] text-[#F59A86] hover:bg-[#D9534F] hover:text-white"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  )}
                 </div>
               </div>
-              <input
-                type="checkbox"
-                checked={autoRotateHost}
-                onChange={(e) => setAutoRotateHost(e.target.checked)}
-                className="h-4 w-4 accent-[#D98A36]"
-              />
-            </label>
+            </div>
+
+            {/* Inline Custom Word Pack Builder */}
+            {showPackBuilder && (
+              <div className="mt-3 space-y-2.5 rounded-xl border border-[#D98A36]/30 bg-[#140F0D] p-3.5">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-bold text-[#F0A94F]">سازنده بسته کلمات سفارشی (۳ تا ۴۰ کلمه)</span>
+                  <span className="text-[#A3917E] tabular-nums">{parsedNewWords.length} کلمه معتبر</span>
+                </div>
+                <input
+                  type="text"
+                  maxLength={28}
+                  value={newPackTitle}
+                  onChange={(e) => setNewPackTitle(e.target.value)}
+                  placeholder="نام بسته (مثلاً: اصطلاحات رفقا یا فیلم‌های ایرانی)"
+                  className="w-full rounded-lg border border-[#F5EDE3]/12 bg-[#120E0C] px-3 py-2 text-xs text-[#F5EDE3] placeholder-[#A3917E] outline-none focus:border-[#D98A36]"
+                />
+                <textarea
+                  rows={3}
+                  value={newPackWordsText}
+                  onChange={(e) => setNewPackWordsText(e.target.value)}
+                  placeholder="کلمات فارسی را با ویرگول یا خط جدید جدا کنید:&#10;فانوس، قرمه‌سبزی، سینما، گیتار، کهکشان"
+                  className="w-full rounded-lg border border-[#F5EDE3]/12 bg-[#120E0C] px-3 py-2 text-xs text-[#F5EDE3] placeholder-[#A3917E] outline-none focus:border-[#D98A36]"
+                />
+                <button
+                  type="button"
+                  disabled={parsedNewWords.length < 3}
+                  onClick={handleSaveNewPack}
+                  className="w-full rounded-lg bg-[#2EA87E] py-2 text-xs font-bold text-[#120E0C] hover:bg-[#38C091] disabled:opacity-40"
+                >
+                  ذخیره و اتصال بسته به این میز
+                </button>
+              </div>
+            )}
+
+            {/* 2-Team Mode + Auto Rotate Host toggles */}
+            <div className="mt-4 grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <label className="flex cursor-pointer items-center justify-between gap-2 rounded-xl border border-[#F5EDE3]/8 bg-[#140F0D] px-3.5 py-2.5">
+                <div className="flex items-center gap-2">
+                  <Swords className="h-4 w-4 shrink-0 text-[#F0A94F]" />
+                  <div>
+                    <div className="text-xs font-bold text-[#F5EDE3]">حالت تیمی دوگروهه</div>
+                    <div className="text-[11px] text-[#A3917E]">کهربا مقابل زمرد (+۱۰ همکاری)</div>
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={teamMode}
+                  onChange={(e) => setTeamMode(e.target.checked)}
+                  className="h-4 w-4 accent-[#D98A36]"
+                />
+              </label>
+
+              <label className="flex cursor-pointer items-center justify-between gap-2 rounded-xl border border-[#F5EDE3]/8 bg-[#140F0D] px-3.5 py-2.5">
+                <div className="flex items-center gap-2">
+                  <RotateCw className="h-4 w-4 shrink-0 text-[#D98A36]" />
+                  <div>
+                    <div className="text-xs font-bold text-[#F5EDE3]">چرخش خودکار میزبان</div>
+                    <div className="text-[11px] text-[#A3917E]">نوبت میزبانی بین بازیکنان می‌چرخد</div>
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={autoRotateHost}
+                  onChange={(e) => setAutoRotateHost(e.target.checked)}
+                  className="h-4 w-4 accent-[#D98A36]"
+                />
+              </label>
+            </div>
           </div>
 
           <button
@@ -362,7 +746,13 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
             className="mt-5 flex w-full items-center justify-center gap-2 rounded-xl bg-[#D98A36] px-5 py-3 text-sm font-bold text-[#120E0C] transition-colors hover:bg-[#F0A94F] disabled:cursor-not-allowed disabled:opacity-45"
           >
             <Plus className="h-4 w-4" />
-            <span>{tournamentRounds > 0 ? `ساخت کاپ ${tournamentRounds} راندی` : 'ساخت میز و شروع میزبانی'}</span>
+            <span>
+              {teamMode
+                ? 'ساخت میز رقابت تیمی'
+                : tournamentRounds > 0
+                  ? `ساخت کاپ ${tournamentRounds} راندی`
+                  : 'ساخت میز و شروع میزبانی'}
+            </span>
           </button>
         </form>
 
@@ -385,6 +775,7 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                 onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
                 placeholder="ABCD"
                 dir="ltr"
+                aria-label="کد چهارحرفی اتاق"
                 className="w-32 rounded-xl border border-[#D98A36]/25 bg-[#120E0C] px-3.5 py-2.5 text-center font-mono text-base font-bold tracking-[0.25em] text-[#F0A94F] placeholder-[#A3917E]/50 outline-none focus:border-[#D98A36]"
               />
               <button
@@ -419,7 +810,7 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
               </span>
             </div>
 
-            <div className="mt-3 flex-1 space-y-2.5 overflow-y-auto max-h-[290px]">
+            <div className="mt-3 flex-1 space-y-2.5 overflow-y-auto max-h-[340px]">
               {publicRooms.length === 0 ? (
                 <div className="flex h-full flex-col items-center justify-center py-8 text-center">
                   <p className="text-sm font-semibold text-[#D6C7B5]">
@@ -453,6 +844,18 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                             <Timer className="h-3 w-3" />
                             {modeName}
                           </span>
+                          {room.teamMode && (
+                            <>
+                              <span>·</span>
+                              <span className="text-[#56DFAD]">تیمی</span>
+                            </>
+                          )}
+                          {room.hasCustomPack && (
+                            <>
+                              <span>·</span>
+                              <span className="text-[#F0A94F]">بسته سفارشی</span>
+                            </>
+                          )}
                           {room.tournamentRounds > 0 && (
                             <>
                               <span>·</span>

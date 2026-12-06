@@ -35,6 +35,20 @@ service cloud.firestore {
       return val is string && val.size() == 7 && val.matches('^#[0-9a-fA-F]{6}$');
     }
 
+    function isValidCafeTheme(val) {
+      return val is string && (val == 'cozy' || val == 'rainy' || val == 'neon' || val == 'sunset');
+    }
+
+    function isValidGraphicsQuality(val) {
+      return val is string && (val == 'high' || val == 'balanced' || val == 'turbo');
+    }
+
+    function isValidBoundedStringList(arr, maxLen, maxItemLen) {
+      return arr is list
+        && arr.size() <= maxLen
+        && (arr.size() == 0 || (arr[0] is string && arr[0].size() >= 1 && arr[0].size() <= maxItemLen));
+    }
+
     function isValidPublicProfile(data, userId) {
       return data.keys().hasAll([
           'uid', 'displayName', 'avatar', 'color', 'photoURL',
@@ -46,6 +60,7 @@ service cloud.firestore {
           'uid', 'displayName', 'avatar', 'color', 'photoURL',
           'score', 'gamesPlayed', 'wins', 'contactsSuccess',
           'disconnectsSuccess', 'bestStreak', 'isPublic',
+          'xp', 'level', 'badgeCount',
           'createdAt', 'updatedAt'
         ])
         && data.uid is string && data.uid == userId && data.uid == request.auth.uid && isValidId(data.uid)
@@ -59,6 +74,9 @@ service cloud.firestore {
         && data.contactsSuccess is number && data.contactsSuccess >= 0 && data.contactsSuccess <= 100000
         && data.disconnectsSuccess is number && data.disconnectsSuccess >= 0 && data.disconnectsSuccess <= 100000
         && data.bestStreak is number && data.bestStreak >= 0 && data.bestStreak <= 1000
+        && (!('xp' in data) || (data.xp is number && data.xp >= 0 && data.xp <= 500000))
+        && (!('level' in data) || (data.level is number && data.level >= 1 && data.level <= 99))
+        && (!('badgeCount' in data) || (data.badgeCount is number && data.badgeCount >= 0 && data.badgeCount <= 16))
         && data.isPublic is bool && data.isPublic == true
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -71,14 +89,31 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'uid', 'email', 'soundEnabled', 'graphicsQuality',
-          'preferredAvatar', 'preferredColor', 'createdAt', 'updatedAt'
+          'cafeTheme', 'preferredAvatar', 'preferredColor',
+          'xp', 'currentWinStreak', 'badges',
+          'dailyDate', 'dailyRounds', 'dailyContacts', 'dailyPowerups', 'dailyWins',
+          'claimedMissionIds', 'sfxVolume', 'ambienceVolume', 'voiceVolume',
+          'createdAt', 'updatedAt'
         ])
         && data.uid is string && data.uid == userId && data.uid == request.auth.uid && isValidId(data.uid)
         && data.email is string && data.email.size() <= 254
         && data.soundEnabled is bool
-        && data.graphicsQuality is string && (data.graphicsQuality == 'high' || data.graphicsQuality == 'balanced')
+        && isValidGraphicsQuality(data.graphicsQuality)
+        && (!('cafeTheme' in data) || isValidCafeTheme(data.cafeTheme))
         && data.preferredAvatar is string && data.preferredAvatar.size() >= 1 && data.preferredAvatar.size() <= 16
         && isValidHexColor(data.preferredColor)
+        && (!('xp' in data) || (data.xp is number && data.xp >= 0 && data.xp <= 500000))
+        && (!('currentWinStreak' in data) || (data.currentWinStreak is number && data.currentWinStreak >= 0 && data.currentWinStreak <= 1000))
+        && (!('badges' in data) || isValidBoundedStringList(data.badges, 16, 32))
+        && (!('dailyDate' in data) || (data.dailyDate is string && data.dailyDate.size() <= 16))
+        && (!('dailyRounds' in data) || (data.dailyRounds is number && data.dailyRounds >= 0 && data.dailyRounds <= 500))
+        && (!('dailyContacts' in data) || (data.dailyContacts is number && data.dailyContacts >= 0 && data.dailyContacts <= 500))
+        && (!('dailyPowerups' in data) || (data.dailyPowerups is number && data.dailyPowerups >= 0 && data.dailyPowerups <= 500))
+        && (!('dailyWins' in data) || (data.dailyWins is number && data.dailyWins >= 0 && data.dailyWins <= 500))
+        && (!('claimedMissionIds' in data) || isValidBoundedStringList(data.claimedMissionIds, 6, 40))
+        && (!('sfxVolume' in data) || (data.sfxVolume is number && data.sfxVolume >= 0 && data.sfxVolume <= 1))
+        && (!('ambienceVolume' in data) || (data.ambienceVolume is number && data.ambienceVolume >= 0 && data.ambienceVolume <= 1))
+        && (!('voiceVolume' in data) || (data.voiceVolume is number && data.voiceVolume >= 0 && data.voiceVolume <= 1))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -109,6 +144,22 @@ service cloud.firestore {
         && data.createdAt is timestamp && data.createdAt == request.time;
     }
 
+    function isValidCustomPack(data, userId, packId) {
+      return data.keys().hasAll([
+          'packId', 'userId', 'title', 'words', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'packId', 'userId', 'title', 'words', 'createdAt', 'updatedAt'
+        ])
+        && data.packId is string && data.packId == packId && isValidId(data.packId)
+        && data.userId is string && data.userId == userId && data.userId == request.auth.uid && isValidId(data.userId)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 32
+        && data.words is list && data.words.size() >= 3 && data.words.size() <= 40
+        && data.words[0] is string && data.words[0].size() >= 2 && data.words[0].size() <= 40
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // 1. Public Leaderboard & Player Stats (Zero PII)
     match /players_public/{userId} {
       allow get: if isValidId(userId) && (isOwner(userId) || (resource != null && existing().isPublic == true));
@@ -125,7 +176,10 @@ service cloud.firestore {
         && incoming().wins == 0
         && incoming().contactsSuccess == 0
         && incoming().disconnectsSuccess == 0
-        && incoming().bestStreak == 0;
+        && incoming().bestStreak == 0
+        && (!('xp' in incoming()) || incoming().xp == 0)
+        && (!('level' in incoming()) || incoming().level == 1)
+        && (!('badgeCount' in incoming()) || incoming().badgeCount == 0);
 
       allow update: if isVerifiedUser()
         && isValidId(userId)
@@ -138,12 +192,12 @@ service cloud.firestore {
           // Action 1: Update public appearance
           incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'avatar', 'color', 'photoURL', 'updatedAt'])
           ||
-          // Action 2: Record completed match stats (strictly bounded deltas)
+          // Action 2: Record completed match stats + progression (strictly bounded deltas)
           (
             incoming().diff(existing()).affectedKeys().hasOnly([
               'score', 'gamesPlayed', 'wins', 'contactsSuccess',
-              'disconnectsSuccess', 'bestStreak', 'displayName',
-              'avatar', 'color', 'photoURL', 'updatedAt'
+              'disconnectsSuccess', 'bestStreak', 'xp', 'level', 'badgeCount',
+              'displayName', 'avatar', 'color', 'photoURL', 'updatedAt'
             ])
             && incoming().gamesPlayed == existing().gamesPlayed + 1
             && incoming().score >= existing().score
@@ -156,6 +210,17 @@ service cloud.firestore {
             && incoming().disconnectsSuccess <= existing().disconnectsSuccess + 30
             && incoming().bestStreak >= existing().bestStreak
             && incoming().bestStreak <= existing().bestStreak + 1
+            && (!('xp' in incoming()) || (('xp' in existing())
+              ? (incoming().xp >= existing().xp && incoming().xp <= existing().xp + 600)
+              : (incoming().xp >= 0 && incoming().xp <= 600)))
+          )
+          ||
+          // Action 3: Sync XP / Level / Badge count after daily mission claim
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['xp', 'level', 'badgeCount', 'updatedAt'])
+            && (!('xp' in incoming()) || (('xp' in existing())
+              ? (incoming().xp >= existing().xp && incoming().xp <= existing().xp + 250)
+              : (incoming().xp >= 0 && incoming().xp <= 250)))
           )
         );
 
@@ -181,10 +246,21 @@ service cloud.firestore {
         && incoming().uid == existing().uid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'email', 'soundEnabled', 'graphicsQuality',
-          'preferredAvatar', 'preferredColor', 'updatedAt'
-        ]);
+        && (
+          // Action 1: Update personal appearance, theme, graphics, and audio mixer preferences
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'email', 'soundEnabled', 'graphicsQuality', 'cafeTheme',
+            'preferredAvatar', 'preferredColor',
+            'sfxVolume', 'ambienceVolume', 'voiceVolume', 'updatedAt'
+          ])
+          ||
+          // Action 2: Sync player progression, badges, win streak, and daily missions
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'xp', 'currentWinStreak', 'badges',
+            'dailyDate', 'dailyRounds', 'dailyContacts', 'dailyPowerups', 'dailyWins',
+            'claimedMissionIds', 'updatedAt'
+          ])
+        );
 
       allow delete: if false;
 
@@ -211,6 +287,49 @@ service cloud.firestore {
           && exists(/databases/$(database)/documents/users_private/$(userId));
 
         allow update, delete: if false;
+      }
+
+      // 4. Custom Word Packs Subcollection (Owner-Only + Master Gate)
+      match /custom_packs/{packId} {
+        allow get: if isSignedIn()
+          && isValidId(userId)
+          && isValidId(packId)
+          && isOwner(userId)
+          && exists(/databases/$(database)/documents/users_private/$(userId));
+
+        allow list: if isSignedIn()
+          && isValidId(userId)
+          && isOwner(userId)
+          && existing().userId == request.auth.uid
+          && request.query.limit <= 20
+          && exists(/databases/$(database)/documents/users_private/$(userId));
+
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(packId)
+          && isOwner(userId)
+          && isValidCustomPack(incoming(), userId, packId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users_private/$(userId));
+
+        allow update: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(packId)
+          && isOwner(userId)
+          && isValidCustomPack(incoming(), userId, packId)
+          && incoming().packId == existing().packId
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'words', 'updatedAt'])
+          && exists(/databases/$(database)/documents/users_private/$(userId));
+
+        allow delete: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(packId)
+          && isOwner(userId)
+          && exists(/databases/$(database)/documents/users_private/$(userId));
       }
     }
   }
