@@ -397,7 +397,7 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
                     ? 'border-[#5CC9F5]/35 bg-[#142029]'
                     : item.kind === 'success'
                       ? 'border-[#2EA87E]/25 bg-[#15241D]'
-                      : item.kind === 'danger'
+                      : item.kind === 'fail' || item.kind === 'disconnect'
                         ? 'border-[#E06D53]/25 bg-[#281614]'
                         : 'border-[#F5EDE3]/8 bg-[#201813]'
                 }`}

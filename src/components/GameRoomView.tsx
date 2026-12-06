@@ -700,7 +700,7 @@ export const GameRoomView: React.FC<GameRoomViewProps> = ({
         <button
           type="button"
           onClick={() => setDockCollapsed((v) => !v)}
-          className="pointer-events-auto mb-1.5 flex items-center gap-1.5 rounded-t-xl border border-b-0 border-[#D98A36]/25 bg-[#18120E]/94 px-4 py-1 text-xs font-semibold text-[#D6C7B5] transition-colors hover:text-[#F0A94F]"
+          className="pointer-events-auto flex items-center gap-1.5 rounded-t-xl border border-b-0 border-[#D98A36]/25 bg-[#18120E]/94 px-3.5 py-0.5 text-[11px] font-semibold text-[#D6C7B5] transition-colors hover:text-[#F0A94F]"
         >
           {dockCollapsed ? (
             <>

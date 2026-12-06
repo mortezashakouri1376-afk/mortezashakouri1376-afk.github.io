@@ -217,7 +217,7 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
           <button
             type="button"
             data-start="true"
-            disabled={!connected || !playerName.trim()}
+            disabled={!connected}
             onClick={() => onStartSoloPractice(category)}
             className="flex items-center gap-2 rounded-xl bg-[#2EA87E] px-5 py-2.5 text-xs font-bold text-[#120E0C] transition-colors hover:bg-[#38C091] disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap"
           >
@@ -345,7 +345,7 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
 
           <div className="lg:col-span-5">
             <span className="block text-xs font-semibold text-[#D6C7B5]">آواتار میز</span>
-            <div className="mt-2 flex flex-wrap gap-1.5">
+            <div className="mt-2 grid w-fit grid-cols-6 gap-1.5">
               {AVATARS.map((item) => (
                 <button
                   key={item}
@@ -366,7 +366,7 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
 
           <div className="lg:col-span-3">
             <span className="block text-xs font-semibold text-[#D6C7B5]">رنگ فنجان و هاله</span>
-            <div className="mt-2 flex flex-wrap gap-2">
+            <div className="mt-2 grid w-fit grid-cols-4 gap-2.5">
               {PLAYER_COLORS.map((swatch) => (
                 <button
                   key={swatch}
@@ -428,7 +428,7 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                   {progression.badges.length} از {BADGE_DEFINITIONS.length}
                 </span>
               </div>
-              <div className="grid grid-cols-4 gap-1.5">
+              <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4 lg:grid-cols-2">
                 {BADGE_DEFINITIONS.map((b) => {
                   const unlocked = unlockedBadgesSet.has(b.id);
                   return (

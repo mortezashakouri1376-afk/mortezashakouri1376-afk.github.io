@@ -27,7 +27,7 @@ import {
   type TeamId,
   type TournamentChampion,
   type WordCategoryId,
-} from './shared/types.js';
+} from './shared/types.ts';
 import {
   advanceRevealedLength,
   countVisibleLetters,
@@ -36,7 +36,7 @@ import {
   normalizePersian,
   pickRandomWord,
   sanitizeSecretWord,
-} from './shared/wordBank.js';
+} from './shared/wordBank.ts';
 
 const DEFAULT_PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
@@ -108,6 +108,7 @@ interface ServerRoom {
   teamScores: { amber: number; emerald: number };
   usedClueWords: Set<string>;
   usedSecretWords: Set<string>;
+  suggestedWords: Set<string>;
   tournamentFinished: boolean;
   tournamentChampion: TournamentChampion | null;
   history: HistoryItem[];
@@ -331,18 +332,18 @@ export async function createContactServer(
 
   function emitPowerUpEvent(
     room: ServerRoom,
-    type: PowerUpType,
+    powerType: PowerUpType,
     actor: ServerPlayer,
     title: string,
-    subtitle: string
+    message: string
   ): void {
     const event: PowerUpEvent = {
       id: makeId(4),
-      type,
-      actorId: actor.id,
-      actorName: actor.name,
+      powerType,
+      playerId: actor.id,
+      playerName: actor.name,
       title,
-      subtitle,
+      message,
       at: Date.now(),
     };
     broadcastEvent(room, { type: 'powerup:event', event });
@@ -1410,6 +1411,7 @@ export async function createContactServer(
         teamScores: { amber: 0, emerald: 0 },
         usedClueWords: new Set(),
         usedSecretWords: new Set(),
+        suggestedWords: new Set(),
         tournamentFinished: false,
         tournamentChampion: null,
         history: [],
@@ -2093,7 +2095,14 @@ export async function createContactServer(
     // Host requests a random Persian word suggestion (non-repeating & custom-pack aware!)
     if (msg.type === 'room:suggest_word') {
       if (!isHost) return;
-      const suggestion = pickRandomWord(room.settings.category, room.usedSecretWords, room.customWords);
+      const exclude = new Set<string>([...room.usedSecretWords, ...room.suggestedWords]);
+      let suggestion = pickRandomWord(room.settings.category, exclude, room.customWords);
+      const normSug = normalizePersian(suggestion);
+      if (exclude.has(normSug) && room.suggestedWords.size > 0) {
+        room.suggestedWords.clear();
+        suggestion = pickRandomWord(room.settings.category, room.usedSecretWords, room.customWords);
+      }
+      room.suggestedWords.add(normalizePersian(suggestion));
       sendToPlayer(me, { type: 'room:word_suggestion', word: suggestion });
       return;
     }

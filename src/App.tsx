@@ -601,6 +601,20 @@ export function App() {
     return () => window.clearInterval(id);
   }, [countdownEndsAt, clueExpiresAt, submitEndsAt, socket.clockOffsetMs]);
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (showTutorial) setShowTutorial(false);
+      else if (showAudioMixer) setShowAudioMixer(false);
+      else if (showHostControls) setShowHostControls(false);
+      else if (showInviteQr) setShowInviteQr(false);
+      else if (showShareResult) setShowShareResult(false);
+      else if (drawerOpen) setDrawerOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showTutorial, showAudioMixer, showHostControls, showInviteQr, showShareResult, drawerOpen]);
+
   const handleToggleGraphics = useCallback(() => {
     soundEngine.click();
     setGraphicsPreference((prev) => {

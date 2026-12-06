@@ -4,10 +4,12 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import type {
   ActiveGraphicsTier,
+  CafeThemeId,
   ComboEvent,
   GamePhase,
   GraphicsPreference,
   PlayerState,
+  PowerUpEvent,
   ReactionBurst,
 } from '../../shared/types';
 
@@ -26,6 +28,11 @@ export interface CafeArena3DProps {
   speakingLevelsRef: React.MutableRefObject<Record<string, number>>;
   recentReaction: ReactionBurst | null;
   recentCombo: ComboEvent | null;
+  recentPowerUp?: PowerUpEvent | null;
+  cafeTheme?: CafeThemeId;
+  clueShielded?: boolean;
+  teamMode?: boolean;
+  showTrophy?: boolean;
   cameraPreset: CameraPreset;
   selectedPlayerId: string | null;
   graphicsPreference: GraphicsPreference;
@@ -282,11 +289,23 @@ const CAMERA_TARGETS: Record<
   top: { pos: [0, 8.6, 2.2], target: [0, 0.25, 0] },
 };
 
+const THEME_LIGHT_PALETTES: Record<
+  CafeThemeId,
+  { bg: number; key: number; rim: number; sconce: number; mote: number }
+> = {
+  cozy: { bg: 0x120e0c, key: 0xffd29d, rim: 0x88a8d8, sconce: 0xffc882, mote: 0xffd599 },
+  rainy: { bg: 0x0b121b, key: 0xa4d2ff, rim: 0x5ca8e8, sconce: 0x8cc6ff, mote: 0x9fd2ff },
+  neon: { bg: 0x0d0919, key: 0xd3b0ff, rim: 0x4de6d2, sconce: 0xc28cff, mote: 0xd9b8ff },
+  sunset: { bg: 0x190d09, key: 0xffa470, rim: 0xd96b52, sconce: 0xff9f68, mote: 0xffbd8a },
+};
+
+const DEMO_POWERUPS = { freeze: 1, shield: 1, hint: 1 };
+
 const DEMO_PLAYERS: PlayerState[] = [
-  { id: 'demo1', name: 'سارا', avatar: '☕', color: '#D98A36', score: 140, roundScore: 0, contactsCount: 0, disconnectsCount: 0, streak: 2, disconnected: false, inVoice: false, muted: false },
-  { id: 'demo2', name: 'آرش', avatar: '🦊', color: '#2EA87E', score: 110, roundScore: 0, contactsCount: 0, disconnectsCount: 0, streak: 0, disconnected: false, inVoice: false, muted: false },
-  { id: 'demo3', name: 'نیلوفر', avatar: '🌙', color: '#E06D53', score: 95, roundScore: 0, contactsCount: 0, disconnectsCount: 0, streak: 0, disconnected: false, inVoice: false, muted: false },
-  { id: 'demo4', name: 'آوا (ربات)', avatar: '🦉', color: '#5B9BD5', score: 80, roundScore: 0, contactsCount: 0, disconnectsCount: 0, streak: 0, isBot: true, disconnected: false, inVoice: false, muted: false },
+  { id: 'demo1', name: 'سارا', avatar: '☕', color: '#D98A36', team: null, score: 140, roundScore: 0, contactsCount: 0, disconnectsCount: 0, powerUpsUsedCount: 0, streak: 2, powerUps: DEMO_POWERUPS, disconnected: false, inVoice: false, muted: false },
+  { id: 'demo2', name: 'آرش', avatar: '🦊', color: '#2EA87E', team: null, score: 110, roundScore: 0, contactsCount: 0, disconnectsCount: 0, powerUpsUsedCount: 0, streak: 0, powerUps: DEMO_POWERUPS, disconnected: false, inVoice: false, muted: false },
+  { id: 'demo3', name: 'نیلوفر', avatar: '🌙', color: '#E06D53', team: null, score: 95, roundScore: 0, contactsCount: 0, disconnectsCount: 0, powerUpsUsedCount: 0, streak: 0, powerUps: DEMO_POWERUPS, disconnected: false, inVoice: false, muted: false },
+  { id: 'demo4', name: 'آوا (ربات)', avatar: '🦉', color: '#5B9BD5', team: null, score: 80, roundScore: 0, contactsCount: 0, disconnectsCount: 0, powerUpsUsedCount: 0, streak: 0, powerUps: DEMO_POWERUPS, isBot: true, disconnected: false, inVoice: false, muted: false },
 ];
 
 export const CafeArena3D: React.FC<CafeArena3DProps> = (props) => {
@@ -320,10 +339,12 @@ export const CafeArena3D: React.FC<CafeArena3DProps> = (props) => {
     userOverrode: false,
   });
 
+  const lastPowerUpIdRef = useRef<string | null>(null);
+
   useEffect(() => {
     seatsDirtyRef.current = true;
     arcDirtyRef.current = true;
-  }, [props.players, props.hostId, props.myPlayerId, props.isLobbyPreview]);
+  }, [props.players, props.hostId, props.myPlayerId, props.isLobbyPreview, props.teamMode]);
 
   useEffect(() => {
     arcDirtyRef.current = true;
@@ -359,6 +380,22 @@ export const CafeArena3D: React.FC<CafeArena3DProps> = (props) => {
       };
     }
   }, [props.recentCombo]);
+
+  useEffect(() => {
+    if (props.recentPowerUp && props.recentPowerUp.id !== lastPowerUpIdRef.current) {
+      lastPowerUpIdRef.current = props.recentPowerUp.id;
+      shockwaveRef.current = {
+        active: true,
+        elapsed: 0,
+        color:
+          props.recentPowerUp.powerType === 'freeze'
+            ? 0x5cc9f5
+            : props.recentPowerUp.powerType === 'shield'
+              ? 0xf0a94f
+              : 0x2ea87e,
+      };
+    }
+  }, [props.recentPowerUp]);
 
   useEffect(() => {
     cameraGoalRef.current.userOverrode = false;
@@ -740,6 +777,81 @@ export const CafeArena3D: React.FC<CafeArena3DProps> = (props) => {
     shockRing.position.y = 0.07;
     shockRing.visible = false;
     lanternGroup.add(shockRing);
+    // ── Physical 3D Tabletop Items: Orbiting Power Cards, Shield Dome, Trophy Cup & Rain ──
+    const powerCardsGroup = new THREE.Group();
+    const powerCardGeo = new THREE.BoxGeometry(0.18, 0.26, 0.022);
+    const powerCardColors = [0x5cc9f5, 0xf0a94f, 0x2ea87e];
+    const powerCardMats = powerCardColors.map(
+      (hex) =>
+        new THREE.MeshStandardMaterial({
+          color: hex,
+          emissive: hex,
+          emissiveIntensity: 0.55,
+          roughness: 0.25,
+          metalness: 0.5,
+        })
+    );
+    const powerCardMeshes = powerCardMats.map((mat, idx) => {
+      const m = new THREE.Mesh(powerCardGeo, mat);
+      const a = (idx / 3) * Math.PI * 2;
+      m.position.set(Math.cos(a) * 0.96, 0.28, Math.sin(a) * 0.96);
+      powerCardsGroup.add(m);
+      return m;
+    });
+    lanternGroup.add(powerCardsGroup);
+
+    // Hexagonal Gold Shield Dome over central lantern (visible when clueShielded)
+    const shieldDomeGeo = new THREE.IcosahedronGeometry(0.68, 1);
+    const shieldDomeMat = new THREE.MeshStandardMaterial({
+      color: 0xf7ca69,
+      emissive: 0xd98a36,
+      emissiveIntensity: 0.85,
+      wireframe: true,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+    });
+    const shieldDome = new THREE.Mesh(shieldDomeGeo, shieldDomeMat);
+    shieldDome.position.y = 0.42;
+    shieldDome.visible = false;
+    lanternGroup.add(shieldDome);
+
+    // Composite 3D Championship Trophy Cup (emerges above lantern on Cup finish)
+    const trophyGroup = new THREE.Group();
+    const trophyCupGeo = new THREE.LatheGeometry(
+      [
+        new THREE.Vector2(0.16, 0),
+        new THREE.Vector2(0.14, 0.05),
+        new THREE.Vector2(0.05, 0.14),
+        new THREE.Vector2(0.06, 0.24),
+        new THREE.Vector2(0.22, 0.42),
+        new THREE.Vector2(0.24, 0.56),
+        new THREE.Vector2(0.2, 0.56),
+        new THREE.Vector2(0.16, 0.36),
+      ],
+      18
+    );
+    const trophyMat = new THREE.MeshStandardMaterial({
+      color: 0xf4c553,
+      emissive: 0xd98a36,
+      emissiveIntensity: 0.42,
+      metalness: 0.92,
+      roughness: 0.18,
+    });
+    const trophyCup = new THREE.Mesh(trophyCupGeo, trophyMat);
+    const trophyHandleGeo = new THREE.TorusGeometry(0.09, 0.018, 6, 14, Math.PI);
+    const trophyHandleL = new THREE.Mesh(trophyHandleGeo, trophyMat);
+    trophyHandleL.position.set(-0.21, 0.44, 0);
+    trophyHandleL.rotation.z = Math.PI / 2;
+    const trophyHandleR = new THREE.Mesh(trophyHandleGeo, trophyMat);
+    trophyHandleR.position.set(0.21, 0.44, 0);
+    trophyHandleR.rotation.z = -Math.PI / 2;
+    trophyGroup.add(trophyCup, trophyHandleL, trophyHandleR);
+    trophyGroup.position.set(0, 0.72, 0);
+    trophyGroup.scale.setScalar(0.001);
+    trophyGroup.visible = false;
+    lanternGroup.add(trophyGroup);
+
     scene.add(lanternGroup);
 
     // ── Ambient Warm Café Dust Motes (InstancedMesh, scaled by quality tier) ──
@@ -761,6 +873,26 @@ export const CafeArena3D: React.FC<CafeArena3DProps> = (props) => {
       scale: 0.55 + Math.random() * 0.85,
     }));
     scene.add(motes);
+
+    // ── Rainy Night Theme InstancedMesh Rain Streaks (Active only in 'rainy' theme) ──
+    const maxRain = isSoftwareGl ? 32 : 76;
+    const rainGeo = new THREE.CylinderGeometry(0.007, 0.007, 0.52, 4);
+    const rainMat = new THREE.MeshBasicMaterial({
+      color: 0x99d2ff,
+      transparent: true,
+      opacity: 0.34,
+      depthWrite: false,
+    });
+    const rainMesh = new THREE.InstancedMesh(rainGeo, rainMat, maxRain);
+    rainMesh.frustumCulled = false;
+    rainMesh.visible = false;
+    const rainSeeds = Array.from({ length: maxRain }, () => ({
+      radius: 5.0 + Math.random() * 6.5,
+      angle: Math.random() * Math.PI * 2,
+      yOffset: Math.random() * 9.0,
+      speed: 5.5 + Math.random() * 3.5,
+    }));
+    scene.add(rainMesh);
 
     // ── Dynamic Seats, Contact Arc, & Floating Reactions ──
     const seatsLayer = new THREE.Group();
@@ -922,7 +1054,13 @@ export const CafeArena3D: React.FC<CafeArena3DProps> = (props) => {
         const isMe = currentProps.myPlayerId === player.id;
         const isBot = Boolean(player.isBot);
         const streak = player.streak || 0;
-        const sig = `${player.name}|${player.avatar}|${player.color}|${player.score}|${streak}|${isHost}|${isMe}|${isBot}|${player.disconnected}`;
+        const ringColor =
+          currentProps.teamMode && player.team
+            ? player.team === 'amber'
+              ? '#F0A94F'
+              : '#2EA87E'
+            : player.color;
+        const sig = `${player.name}|${player.avatar}|${player.color}|${ringColor}|${player.score}|${streak}|${isHost}|${isMe}|${isBot}|${player.disconnected}`;
 
         let visual = seatMap.get(player.id);
         if (!visual) {
@@ -934,8 +1072,8 @@ export const CafeArena3D: React.FC<CafeArena3DProps> = (props) => {
           group.add(seatPad);
 
           const ringMat = new THREE.MeshStandardMaterial({
-            color: player.color,
-            emissive: player.color,
+            color: ringColor,
+            emissive: ringColor,
             emissiveIntensity: 0.7,
             roughness: 0.3,
             metalness: 0.4,
@@ -1042,8 +1180,8 @@ export const CafeArena3D: React.FC<CafeArena3DProps> = (props) => {
             visual.badgeMat.map = freshTex;
             visual.badgeMat.needsUpdate = true;
             visual.badgeTexture = freshTex;
-            visual.ringMat.color.set(player.color);
-            visual.ringMat.emissive.set(player.color);
+            visual.ringMat.color.set(ringColor);
+            visual.ringMat.emissive.set(ringColor);
             visual.cupMat.color.set(player.color);
           }
         }
@@ -1350,6 +1488,26 @@ export const CafeArena3D: React.FC<CafeArena3DProps> = (props) => {
 
       controls.update();
 
+      // Smoothly interpolate Café Lighting Theme (Cozy / Rainy / Neon / Sunset)
+      const themeKey: CafeThemeId = cur.cafeTheme || 'cozy';
+      const themePalette = THEME_LIGHT_PALETTES[themeKey] || THEME_LIGHT_PALETTES.cozy;
+      const themeLerp = Math.min(1, dt * 2.6);
+      _colorTmp.setHex(themePalette.bg);
+      if (scene.background instanceof THREE.Color) {
+        scene.background.lerp(_colorTmp, themeLerp);
+      }
+      if (scene.fog instanceof THREE.FogExp2) {
+        scene.fog.color.lerp(_colorTmp, themeLerp);
+      }
+      _colorTmp.setHex(themePalette.key);
+      keySpot.color.lerp(_colorTmp, themeLerp);
+      _colorTmp.setHex(themePalette.rim);
+      rimLight.color.lerp(_colorTmp, themeLerp);
+      _colorTmp.setHex(themePalette.sconce);
+      sconceMat.color.lerp(_colorTmp, themeLerp);
+      _colorTmp.setHex(themePalette.mote);
+      moteMat.color.lerp(_colorTmp, themeLerp);
+
       // Animate centerpiece crystal & lantern light
       const targetHex = PHASE_COLORS[cur.phase] ?? PHASE_COLORS.setup;
       _colorTmp.setHex(targetHex);
@@ -1357,6 +1515,51 @@ export const CafeArena3D: React.FC<CafeArena3DProps> = (props) => {
       coreMat.emissive.lerp(_colorTmp, Math.min(1, dt * 4));
       coreCrystal.rotation.y += dt * (cur.phase === 'countdown' ? 2.4 : 0.65);
       coreCrystal.position.y = 0.34 + Math.sin(t * 2.1) * 0.032;
+
+      // Animate 3D orbiting Power Cards around the centerpiece lantern
+      powerCardsGroup.rotation.y = t * 0.38;
+      for (let i = 0; i < powerCardMeshes.length; i++) {
+        const cm = powerCardMeshes[i];
+        cm.position.y = 0.28 + Math.sin(t * 2.2 + i * 2.09) * 0.055;
+        cm.rotation.y = -powerCardsGroup.rotation.y + t * 0.8 + i;
+      }
+
+      // Animate Hexagonal Shield Dome when clueShielded
+      const wantShield = Boolean(cur.clueShielded);
+      shieldDomeMat.opacity = THREE.MathUtils.damp(shieldDomeMat.opacity, wantShield ? 0.58 : 0, 7, dt);
+      shieldDome.visible = shieldDomeMat.opacity > 0.02;
+      if (shieldDome.visible) {
+        shieldDome.rotation.y += dt * 0.85;
+        shieldDome.rotation.x = Math.sin(t * 1.4) * 0.14;
+        const sPulse = 1 + Math.sin(t * 4.5) * 0.04;
+        shieldDome.scale.setScalar(sPulse);
+      }
+
+      // Animate 3D Championship Trophy Cup when tournament finishes
+      const wantTrophy = Boolean(cur.showTrophy);
+      const nextTrophyScale = THREE.MathUtils.damp(trophyGroup.scale.x, wantTrophy ? 1.15 : 0.001, 5.5, dt);
+      trophyGroup.scale.setScalar(nextTrophyScale);
+      trophyGroup.visible = nextTrophyScale > 0.03;
+      if (trophyGroup.visible) {
+        trophyGroup.rotation.y += dt * 1.1;
+        trophyGroup.position.y = 0.72 + Math.sin(t * 2.6) * 0.05;
+      }
+
+      // Animate Rainy Night InstancedMesh rain streaks
+      const showRain = themeKey === 'rainy' && activeTier !== 'turbo';
+      rainMesh.visible = showRain;
+      if (showRain) {
+        for (let i = 0; i < maxRain; i++) {
+          const rs = rainSeeds[i];
+          const y = 7.5 - ((t * rs.speed + rs.yOffset) % 9.5);
+          _dummy.position.set(Math.cos(rs.angle) * rs.radius, y, Math.sin(rs.angle) * rs.radius);
+          _dummy.rotation.set(0, 0, 0.08);
+          _dummy.scale.set(1, 1, 1);
+          _dummy.updateMatrix();
+          rainMesh.setMatrixAt(i, _dummy.matrix);
+        }
+        rainMesh.instanceMatrix.needsUpdate = true;
+      }
 
       const flicker = activeTier === 'turbo' ? 0 : Math.sin(t * 7.3) * 0.28 + Math.cos(t * 11.1) * 0.16;
       const shockBoost = shockwaveRef.current.active ? 5.5 : 0;
@@ -1531,12 +1734,14 @@ export const CafeArena3D: React.FC<CafeArena3DProps> = (props) => {
         sconceGeo, sconceShadeGeo, tableTopGeo, brassRimGeo, apronGeo, pedGeo, footGeo,
         coasterGeo, coasterRingGeo, cordGeo, shadeGeo, bulbGeo, lanternBaseGeo, coreGeo,
         glassGeo, lanternCapGeo, lanternProxyGeo, countdownRingGeo, shockGeo, moteGeo, arcSparkGeo,
+        powerCardGeo, shieldDomeGeo, trophyCupGeo, trophyHandleGeo, rainGeo,
       ].forEach((g) => g.dispose());
 
       [
         brassMat, darkOakMat, castIronMat, sharedCeramicMat, sharedCremaMat, invisibleProxyMat,
         floorMat, tableShadowMat, sconceMat, tableTopMat, coasterMat, shadeMat, bulbMat,
         coreMat, glassMat, countdownRingMat, shockMat, moteMat, arcSparkMat,
+        ...powerCardMats, shieldDomeMat, trophyMat, rainMat,
       ].forEach((m) => m.dispose());
 
       walnutTex.dispose();

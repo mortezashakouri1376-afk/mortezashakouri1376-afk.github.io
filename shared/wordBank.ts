@@ -1,4 +1,4 @@
-import type { WordCategoryId } from './types.js';
+import type { WordCategoryId } from './types.ts';
 
 export interface WordClueEntry {
   word: string;
@@ -148,7 +148,7 @@ export function normalizePersian(text: string): string {
     .replace(/[\u200B-\u200F\u202A-\u202E\u2060\uFEFF]/g, '')
     .replace(/\u200C/g, '')
     .replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, ' ')
-    .replace(/\s+/g, ' ')
+    .replace(/\s+/g, '')
     .replace(/\u064A/g, '\u06CC')
     .replace(/\u0643/g, '\u06A9')
     .replace(/[\u0623\u0625\u0622]/g, '\u0627')
@@ -159,9 +159,69 @@ export function normalizePersian(text: string): string {
     .trim();
 }
 
-export function pickRandomWord(category: WordCategoryId): string {
-  const list = PERSIAN_WORD_BANK[category] || PERSIAN_WORD_BANK.general;
-  return list[Math.floor(Math.random() * list.length)];
+export function sanitizeSecretWord(text: string): string {
+  if (!text) return '';
+  return String(text)
+    .replace(/[\u200B\u200D-\u200F\u202A-\u202E\u2060\uFEFF]/g, '')
+    .replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function isInvisibleRevealChar(ch: string): boolean {
+  return !ch || ch === ' ' || ch === '\u200C' || ch === '\u0640' || /[\u064B-\u065F\u0670]/.test(ch);
+}
+
+export function countVisibleLetters(word: string): number {
+  let count = 0;
+  for (const ch of word) {
+    if (!isInvisibleRevealChar(ch)) count += 1;
+  }
+  return count;
+}
+
+/**
+ * Advances `revealedLength` by one visible letter and automatically includes any
+ * trailing ZWNJ/space/diacritic characters so a successful contact never wastes
+ * a turn revealing an invisible half-space.
+ */
+export function advanceRevealedLength(word: string, currentLen: number): number {
+  if (!word) return 0;
+  let idx = Math.max(0, Math.min(word.length, currentLen));
+  if (idx >= word.length) return word.length;
+
+  // Skip any leading invisible chars before the next visible letter
+  while (idx < word.length && isInvisibleRevealChar(word[idx])) {
+    idx += 1;
+  }
+  // Reveal one visible letter
+  if (idx < word.length) {
+    idx += 1;
+  }
+  // Consume any trailing ZWNJ / spaces / diacritics right after it
+  while (idx < word.length && isInvisibleRevealChar(word[idx])) {
+    idx += 1;
+  }
+  return idx;
+}
+
+export function pickRandomWord(
+  category: WordCategoryId,
+  excludeNormalized?: Set<string>,
+  customWords?: string[]
+): string {
+  const pool =
+    customWords && customWords.length > 0
+      ? customWords
+      : PERSIAN_WORD_BANK[category] || PERSIAN_WORD_BANK.general;
+
+  if (excludeNormalized && excludeNormalized.size > 0) {
+    const fresh = pool.filter((w) => !excludeNormalized.has(normalizePersian(w)));
+    if (fresh.length > 0) {
+      return fresh[Math.floor(Math.random() * fresh.length)];
+    }
+  }
+  return pool[Math.floor(Math.random() * pool.length)];
 }
 
 export function findBotClueByPrefix(
@@ -172,21 +232,18 @@ export function findBotClueByPrefix(
   const normPrefix = normalizePersian(prefix);
   if (!normPrefix) return null;
 
+  const isEligible = (entry: WordClueEntry) => {
+    const normWord = normalizePersian(entry.word);
+    return (
+      normWord.startsWith(normPrefix) &&
+      normWord.length > normPrefix.length &&
+      !excludeNormalized.has(normWord)
+    );
+  };
+
   // Prefer matching category first, then fall back to all categories so bots never get stuck
-  const preferred = WORD_CLUE_ENTRIES.filter(
-    (entry) =>
-      entry.category === category &&
-      normalizePersian(entry.word).startsWith(normPrefix) &&
-      !excludeNormalized.has(normalizePersian(entry.word))
-  );
-  const allMatches =
-    preferred.length > 0
-      ? preferred
-      : WORD_CLUE_ENTRIES.filter(
-          (entry) =>
-            normalizePersian(entry.word).startsWith(normPrefix) &&
-            !excludeNormalized.has(normalizePersian(entry.word))
-        );
+  const preferred = WORD_CLUE_ENTRIES.filter((entry) => entry.category === category && isEligible(entry));
+  const allMatches = preferred.length > 0 ? preferred : WORD_CLUE_ENTRIES.filter(isEligible);
 
   if (allMatches.length === 0) return null;
   const chosen = allMatches[Math.floor(Math.random() * allMatches.length)];
@@ -197,7 +254,8 @@ export function findBotClueByPrefix(
 export function findCandidateWordsByPrefix(prefix: string): string[] {
   const normPrefix = normalizePersian(prefix);
   if (!normPrefix) return [];
-  return WORD_CLUE_ENTRIES.filter((entry) =>
-    normalizePersian(entry.word).startsWith(normPrefix)
-  ).map((e) => e.word);
+  return WORD_CLUE_ENTRIES.filter((entry) => {
+    const normWord = normalizePersian(entry.word);
+    return normWord.startsWith(normPrefix) && normWord.length > normPrefix.length;
+  }).map((e) => e.word);
 }
